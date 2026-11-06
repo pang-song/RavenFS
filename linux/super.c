@@ -54,7 +54,7 @@ static const struct inode_operations ravenfs_file_inode_operations;
 static const struct file_operations ravenfs_dir_operations;
 static const struct file_operations ravenfs_file_operations;
 static const struct fs_context_operations ravenfs_context_ops;
-static int ravenfs_sb_write_timestamp(struct super_block *sb, bool is_mount);
+static int ravenfs_sb_write_lifecycle(struct super_block *sb, bool is_mount);
 static int ravenfs_sync_fs(struct super_block *sb, int wait);
 static int ravenfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 
@@ -882,7 +882,7 @@ static void ravenfs_put_super(struct super_block *sb)
 	 */
 	if (sbi && sbi->mounted_at_ns && ravenfs_sb_writable(sb) &&
 	    !ravenfs_is_shutdown(sb)) {
-		int e = ravenfs_sb_write_timestamp(sb, false);
+		int e = ravenfs_sb_write_lifecycle(sb, false);
 
 		if (e)
 			pr_err("ravenfs: umount_time not written (%d) — 盘上留旧值，读侧将判非正常关机\n",
@@ -1219,14 +1219,26 @@ err_mdata:
 }
 
 /*
- * ── Superblock 卷生命周期时间戳回写（Docs/disk_layout_v1.1.md 变更表 #15）──
+ * ── Superblock 卷生命周期时间戳/计数回写（Docs/disk_layout_v2.0.md §4）──
  * 与上面的 ravenfs_parse_superblock（读侧）同段落：读改写同一块、同一 crc 口径。
  *
- * 纪律真值（该行原文要点）：mount_time 非 readonly 挂载写 now；umount_time 干净
- * 卸载写 now；readonly / 审计挂载不写（0 哨兵 = 从未挂载 / 从未干净卸载必须保留）；
- * born 恒为 mkfs 值、modify 只留扩容工具 → **ko 两字段一律不许动**；**只写 Primary
- * SB（设备字节 0），Backup SB 不随动**（救急副本保留 mkfs 时刻）；每次写必重算
- * crc32（原始 4096B、置零 crc 字段、全长重算）。
+ * 归属（v2.0）：`latest_mount/syn/umount` + `system_mount_*` +
+ * `abnormal_shutdown_counts` 由 **ko（系统挂载端）** 维护；`tools_mount_*` 归
+ * 用户态上帝类/工具端，ko 一个字节都不碰。本函数一次事务写齐 ko 侧字段。
+ *
+ * 纪律真值：
+ *   · 挂载（非 readonly）：latest_mount_time = now；system_mount_counter++；
+ *     若上次会话未干净收尾（max(latest_syn, latest_mount) > latest_umount）→
+ *     abnormal_shutdown_counts++。mount 起点同时存入 sbi->mount_start_time。
+ *   · 干净卸载：latest_umount_time = now；system_mount_time_accumulate +=
+ *     now - mount_start_time（只累计干净会话；掉电会话没有收据，不计入）。
+ *   · readonly / 审计挂载一律不写（0 哨兵 = 从未挂载 / 从未干净卸载必须保留）。
+ *   · born 恒为 mkfs 值、modify 只留扩容工具 → **ko 不许动**；**只写 Primary
+ *     SB（设备字节 0），Backup SB 不随动**；每次写必重算 crc32（原始 4096B、
+ *     置零 crc 字段、全长重算）。
+ *
+ * `abnormal` 判据同时看 latest_mount：只按 latest_syn > latest_umount 会漏掉
+ * 「挂载后、首次 30s 同步前就掉电」的会话（latest_syn 还停在上次干净值）。
  *
  * 【为什么直写底层 bdev，不走 ravenfs 自己的 VFS】
  *   SB 在设备字节 0 = FS_block 世界之外；ravenfs 的数据/元数据写路径全在 FS_block
@@ -1266,13 +1278,18 @@ err_mdata:
  * 返回 0 = 已写成功，或按纪律本就不该写（readonly）；负值 = 想写没写成。
  * is_mount=false 时调用方必须自行保证「干净卸载」前提（见 put_super 处三重闸）。
  */
-static int ravenfs_sb_write_timestamp(struct super_block *sb, bool is_mount)
+static int ravenfs_sb_write_lifecycle(struct super_block *sb, bool is_mount)
 {
+	struct ravenfs_sb_info *sbi = sb->s_fs_info;
 	struct buffer_head *bh;
 	struct RavenSuperblock *dsb;
 	void *tmp;
+	u64 now, prev_mount, prev_syn, prev_umount, elapsed;
 	u32 stored, calc;
 	int err = 0;
+
+	if (!sbi)
+		return -EINVAL;
 
 	/* 第一道闸（内置而非只靠调用点）：readonly 挂载一律不写 —— 审计/只读挂载
 	 * 不得把 0 哨兵改成非 0，否则「从未挂载 / 从未干净卸载」的诊断信息当场丢失。 */
@@ -1316,12 +1333,31 @@ static int ravenfs_sb_write_timestamp(struct super_block *sb, bool is_mount)
 		goto out;
 	}
 
-	/* 只动本次该动的那一个 u64：born/modify 恒不许 ko 碰，另一个时间戳原样保留
-	 * （mount > umount 是「非正常关机可检出」的全部依据，绝不能顺手“修齐”）。 */
-	if (is_mount)
-		dsb->latest_mount_time = cpu_to_le64(ktime_get_real_seconds());
-	else
-		dsb->latest_umount_time = cpu_to_le64(ktime_get_real_seconds());
+	/* 时间戳/计数只动 ko 自己那一组：born/modify 恒不碰；tools_mount_* 属于
+	 * 用户态工具端，原样保留（两份真值各管各的，绝不互相“修齐”）。 */
+	now         = ktime_get_real_seconds();
+	prev_mount  = le64_to_cpu(dsb->latest_mount_time);
+	prev_syn    = le64_to_cpu(dsb->latest_syn_time);
+	prev_umount = le64_to_cpu(dsb->latest_umount_time);
+
+	if (is_mount) {
+		/* 上次会话的收据是否缺失/过旧：由本次挂载来补记一次异常关机。 */
+		if (prev_mount && (max(prev_mount, prev_syn) > prev_umount))
+			dsb->abnormal_shutdown_counts = cpu_to_le64(
+				le64_to_cpu(dsb->abnormal_shutdown_counts) + 1);
+
+		dsb->latest_mount_time = cpu_to_le64(now);
+		dsb->system_mount_counter = cpu_to_le64(
+			le64_to_cpu(dsb->system_mount_counter) + 1);
+		sbi->mount_start_time = now;
+	} else {
+		dsb->latest_umount_time = cpu_to_le64(now);
+		/* 只累计干净会话；start==0（理论上不会走到）时不加负值。 */
+		elapsed = (sbi->mount_start_time && now > sbi->mount_start_time) ?
+			  now - sbi->mount_start_time : 0;
+		dsb->system_mount_time_accumulate = cpu_to_le64(
+			le64_to_cpu(dsb->system_mount_time_accumulate) + elapsed);
+	}
 
 	/* crc32 重算回填：此刻 bh->b_data 已是「最终要落盘的 4096B」，置零 crc 字段
 	 * 后全长计算再写回 = mkfs 的 `sb.crc32 = 0; crc32_compute(&sb, 4096)` 同式
@@ -1350,7 +1386,7 @@ out:
  * v2.0 周期同步的 SB 落定：把内存 sbi 里的 inode 数据面四字段刷入 Primary SB，
  * 更新 latest_syn_time，重算 crc32（**最后一步**）。
  *
- * 与 ravenfs_sb_write_timestamp 同口径（直写 bdev 块 0；置零 crc 全长重算；写前
+ * 与 ravenfs_sb_write_lifecycle 同口径（直写 bdev 块 0；置零 crc 全长重算；写前
  * 重验 crc；sync_dirty_buffer + flush）。仅动 5 个字段，其余原样保留。
  */
 int ravenfs_sb_write_sync(struct super_block *sb)
@@ -1510,7 +1546,7 @@ static int ravenfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 *   用它非 0 作「本次挂载的 mount_time 已写成功」的判据：写失败的回滚路径
 	 *   不会开出「只有 umount 没有 mount」的错序收据，改动也锁死在 super.c 单文件。
 	 */
-	err = ravenfs_sb_write_timestamp(sb, true);
+	err = ravenfs_sb_write_lifecycle(sb, true);
 	if (err)
 		return err;
 

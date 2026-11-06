@@ -630,8 +630,9 @@ int ravenfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	u64 size, off, blk, end_blk;
 	int err;
 
-	if (flags & IOMAP_REPORT)
-		return -EOPNOTSUPP;		/* FIEMAP 后置 */
+	/* IOMAP_REPORT（FIEMAP / swapfile 激活）与普通读共用同一套「逻辑→物理」解码：
+	 * 返回 MAPPED/HOLE/INLINE，且 iomap->bdev 已在下方统一填写。swap 激活由
+	 * iomap_swapfile_activate() 迭代本函数，遇到 HOLE/INLINE 会自行拒绝。 */
 	/* IOMAP_WRITE 或 IOMAP_ZERO（iomap_zero_range = fallocate/ZERO_RANGE/残块清零）→ 写向 */
 	if (flags & (IOMAP_WRITE | IOMAP_ZERO))
 		return ravenfs_iomap_begin_write(inode, pos, length, flags, iomap, srcmap);

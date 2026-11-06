@@ -191,12 +191,17 @@ int sbinfo_v20_dump(int fd, const char *path, uint64_t dev_bytes, uint64_t lba_s
     printf("tools_mount    : %llu 次 / %llu 秒\n",
            (unsigned long long)sb.tools_mount_counter,
            (unsigned long long)sb.tools_mount_time_accumulate);
-    if (sb.latest_mount_time == 0 && sb.latest_umount_time == 0 && sb.latest_syn_time == 0)
-        printf("state          : 从未挂载\n");
-    else if (sb.latest_syn_time > sb.latest_umount_time)
-        warn("state          : latest_syn > latest_umount → 上次非正常关机（或仍挂载中）");
-    else
-        printf("state          : 干净卸载历史（latest_umount ≥ latest_syn）\n");
+    {
+        uint64_t last_start = sb.latest_mount_time > sb.latest_syn_time
+                            ? sb.latest_mount_time : sb.latest_syn_time;
+
+        if (sb.latest_mount_time == 0 && sb.latest_umount_time == 0 && sb.latest_syn_time == 0)
+            printf("state          : 从未挂载\n");
+        else if (last_start > sb.latest_umount_time)
+            warn("state          : max(latest_mount, latest_syn) > latest_umount → 上次非正常关机（或仍挂载中）");
+        else
+            printf("state          : 干净卸载历史（latest_umount ≥ max(latest_mount, latest_syn)）\n");
+    }
 
     /* ── 派生几何（v2.0：只有 block bitmap 尾巴） ── */
     printf("\n-- 派生几何（v2.0：仅 block bitmap 尾巴） --\n");

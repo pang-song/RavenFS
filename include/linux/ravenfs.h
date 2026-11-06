@@ -365,6 +365,7 @@ struct ravenfs_sb_info {
 	struct dentry	*dbg_dir;	/* debugfs 挂载点目录（§8；内部探针，root-only） */
 	struct proc_dir_entry *proc_dir;/* procfs 公开出口目录（D-11；`/proc/fs/ravenfs/<s_id>`，人人可读） */
 	u64		mounted_at_ns;	/* stats 文件头行用（非计数器，§8.1） */
+	u64		mount_start_time;	/* 本次挂载的墙钟秒（system_mount_time_accumulate 用） */
 };
 
 /* ── mdata 缓存核心 self 访问器（唯一入口）──────────────────────────────

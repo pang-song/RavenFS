@@ -31,6 +31,7 @@
 #include <linux/timekeeping.h>
 #include <linux/falloc.h>
 #include <linux/posix_acl.h>	/* M6：posix_acl_chmod（chmod 同步 access ACL mask）*/
+#include <linux/swap.h>		/* swap_activate：struct swap_info_struct（sis->bdev） */
 
 #include "ravenfs.h"
 #include "ravenfs_file.h"
@@ -263,6 +264,34 @@ int ravenfs_file_open(struct inode *inode, struct file *file)
 	return generic_file_open(inode, file);
 }
 
+/*
+ * swapfile 激活：把文件逻辑页 → 物理 extents 的映射交给 iomap 核心枚举。
+ *
+ * 与 xfs/zonefs 同款接线：
+ *   · sis->bdev 必须先指向本 FS 的块设备（swap_bdev_ops 直接向它发 bio；
+ *     iomap_swapfile_iter 也会校验 iomap->bdev == sis->bdev）。
+ *   · iomap_swapfile_activate() 先 vfs_fsync（本 FS = ravenfs_fsync，保证 inode/
+ *     映射树/位图已落盘），再以 IOMAP_REPORT 迭代 ravenfs_iomap_ops。
+ *   · HOLE / INLINE / 未提交元数据都会被 iomap 核心判为无效 → swapon 返回 -EINVAL。
+ *     因此 swap 文件必须先用 fallocate 全量分配（不能是稀疏文件）。
+ *   · swap I/O 走块层（sis->bdev），不需要 a_ops->swap_rw；激活期也无需长期持有
+ *     ravenfs 私有锁——extent 树在 fsync 后已稳定，S_SWAPFILE 由 VFS 拦截写。
+ */
+static int ravenfs_swap_activate(struct swap_info_struct *sis,
+				 struct file *file, sector_t *span)
+{
+	struct inode *inode = file_inode(file);
+	struct super_block *sb = inode->i_sb;
+
+	if (!S_ISREG(inode->i_mode))
+		return -EINVAL;
+	if (ravenfs_is_shutdown(sb))
+		return -EIO;
+
+	sis->bdev = sb->s_bdev;
+	return iomap_swapfile_activate(sis, file, span, &ravenfs_iomap_ops);
+}
+
 /* iomap 家族 a_ops（spec §2.2，7.2.3 核实版）：无 write_begin/write_end */
 const struct address_space_operations ravenfs_aops = {
 	.read_folio		= ravenfs_read_folio,
@@ -274,6 +303,7 @@ const struct address_space_operations ravenfs_aops = {
 	.migrate_folio		= filemap_migrate_folio,
 	.is_partially_uptodate	= iomap_is_partially_uptodate,
 	.error_remove_folio	= generic_error_remove_folio,
+	.swap_activate		= ravenfs_swap_activate,
 };
 
 /*

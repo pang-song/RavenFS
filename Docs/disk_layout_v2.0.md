@@ -144,16 +144,31 @@ Primary & Backup 均为 **4096B（packed）**，布局逐字节相同。
 | 184 | 8 | `latest_mount_time` | 最近挂载（0 = 从未） |
 | 192 | 8 | `latest_syn_time` | 最近一次周期同步（sb + 映射面 + 空闲面刷回）时刻 |
 | 200 | 8 | `latest_umount_time` | 最近**干净卸载**（0 = 从未） |
-| 208 | 8 | `system_mount_time_accumulate` | 系统挂载累计秒 |
-| 216 | 8 | `system_mount_counter` | 系统挂载次数 |
-| 224 | 8 | `tools_mount_time_accumulate` | 工具挂载累计秒 |
-| 232 | 8 | `tools_mount_counter` | 工具挂载次数 |
-| 240 | 8 | `abnormal_shutdown_counts` | 非正常关机累计 |
+| 208 | 8 | `system_mount_time_accumulate` | 系统挂载累计秒（ko 维护；只累计干净会话） |
+| 216 | 8 | `system_mount_counter` | 系统挂载次数（ko 维护；每次 rw 挂载 +1） |
+| 224 | 8 | `tools_mount_time_accumulate` | 工具挂载累计秒（用户态上帝类/工具端维护） |
+| 232 | 8 | `tools_mount_counter` | 工具挂载次数（用户态上帝类/工具端维护） |
+| 240 | 8 | `abnormal_shutdown_counts` | 非正常关机累计（ko 在下次挂载时补记） |
 | 248 | 3848 | `pad[3848]` | 248(实字段) + 3848 = 4096；**加字段必须同步减 pad**（`static_assert` 兜底） |
 
 **识别**：只比对 `magic[0] == RFS_SB_MAGIC_W0`（前缀匹配），`magic[1..3]` 随机部分由 crc32 兜底。
-**断电判据**：`latest_syn_time > latest_umount_time` ⇒ 上次非正常关机（或仍挂载中）。
+**断电判据**：`max(latest_syn_time, latest_mount_time) > latest_umount_time` ⇒ 上次非正常关机（或仍挂载中）。
+（只按 `latest_syn` 会漏掉「挂载后、首次 30s 同步前掉电」；`abnormal_shutdown_counts` 与 `sbinfo` 均用此判据。）
 **Backup SB 不随动**（保留 mkfs/最后写时刻；时间戳只 Primary 维护）。
+
+### 4.1 生命周期字段归属与更新规则（ko 侧）
+
+- **系统挂载（ko）**：`latest_mount_time = now`、`system_mount_counter++`；
+  挂载起点记入内存 `sbi->mount_start_time`（不落盘）。
+- **干净卸载（ko）**：`latest_umount_time = now`、`system_mount_time_accumulate +=
+  now - mount_start_time`。掉电/异常会话没有卸载收据 → 不计入累计秒。
+- **异常关机补记（ko）**：下次 rw 挂载时，若
+  `max(latest_syn_time, latest_mount_time) > latest_umount_time`，则
+  `abnormal_shutdown_counts++` 后**再**写新的 `latest_mount_time`。加入
+  `latest_mount_time` 是为了覆盖「挂载后、首次 30s 同步前就掉电」（此时
+  `latest_syn_time` 仍停在上次干净值）。
+- **工具挂载**：`tools_mount_*` 由用户态上帝类/离线工具维护，ko 不读写。
+- readonly / 审计挂载不写任何生命周期字段（保留 0 哨兵与 mount>umount 证据）。
 
 ---
 
@@ -698,7 +713,7 @@ CLI：`mkfs.ravenfs --v2.0 [-f]`；`--inode-ratio/--inode-count` 在 v2.0 下被
 
 ### 17.6 断电判据 / 周期
 
-`latest_syn_time > latest_umount_time` ⇒ 非正常关机（或仍挂载）。30s 周期刷回（sb + 映射面 + 空闲面）为设计目标。
+`max(latest_syn_time, latest_mount_time) > latest_umount_time` ⇒ 非正常关机（或仍挂载）。30s 周期刷回（sb + 映射面 + 空闲面）为设计目标。
 
 ---
 
