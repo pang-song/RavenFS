@@ -3,26 +3,22 @@
 #   内核更新：DKMS alpm hook 自动为每个已装内核重编（需对应 *-headers）。
 #   initramfs：自带 /etc/mkinitcpio.conf.d/ravenfs.conf → 自动入镜像。
 #
-# pkgver=0.2.4（2026-10-23）—— 本版本内容：
-#   · D-4：O_DIRECT（iomap DIO）落地。->open 置 FMODE_CAN_ODIRECT；读写在
-#     read_iter/write_iter 自路由 iomap_dio_rw（不走 a_ops->direct_IO）；
-#     写 4K 对齐 + FORCE_WAIT + -ENOTBLK 回退；inline 文件 DIO 读走
-#     iomap_dio_inline_iter。详见 Docs/linux/ravenfs-linux-ko-defects.md D-4。
-#   · mdata 空闲强淘汰：TTL work 在静置 ravenfs_idle_squeeze_seconds（默认 30s）
-#     后触发 SQUEEZE_LOWLOAD，回收冷行与空表；与用户 ioctl 共用 squeeze_lock；
-#     /proc stats 新增 md_idle_squeeze / md_idle_ms。
+# pkgver=0.2.5（2026-11-06）—— 本版本内容：
+#   · system_mount 生命周期补齐：ko 在 rw 挂载/干净卸载时维护
+#     latest_mount_time / latest_umount_time、system_mount_counter、
+#     system_mount_time_accumulate；下次挂载补记 abnormal_shutdown_counts。
+#   · swapfile 激活：ravenfs_aops.swap_activate + iomap IOMAP_REPORT，
+#     支持 fallocate 预分配后的 swapon（swap I/O 走 sis->bdev）。
+#   · sbinfo 断电判据同步为 max(latest_mount, latest_syn) > latest_umount。
 #
 # ⚠️ 盘面 v2.0：与 v1.x 不兼容 → 需 reformat，无迁移工具。
 #
-# pkgrel=2（2026-10-27）—— 新增公共盘面契约头安装：
-#   /usr/include/ravenfs/{disk_struct_v2.0.h, magics.h, rc.hpp}
-#   供 init.elf / panic.elf / 宿主工具以 <ravenfs/...> 消费；
-#   /usr/src/ravenfs-<pkgver>/include 的 DKMS 内部快照保持不变（路径随版本变，
-#   不能作为消费方的稳定 -I）。
+# 包内容沿用 0.2.4 pkgrel=2：DKMS 源快照 + 公共盘面契约头
+# /usr/include/ravenfs/{disk_struct_v2.0.h, magics.h, rc.hpp} + /usr/bin/rfs_cachectl。
 pkgname=ravenfs-dkms
-pkgver=0.2.4
+pkgver=0.2.5
 
-pkgrel=2
+pkgrel=1
 pkgdesc="RavenFS (experimental) kernel module, built via DKMS"
 arch=('x86_64')
 url="https://github.com/openclaw/openclaw"
