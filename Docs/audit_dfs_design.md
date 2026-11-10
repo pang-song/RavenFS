@@ -100,6 +100,7 @@ struct audit_walk_ctx_t {   // 递归携带
 };
 struct audit_walk_report_t { /* btree/inode/namedata/inodeplane/xattr_bad, multi_ref/claim,
     link/dotdot, unprotected_{blk,ino}, leaked_{blk,ino}; namedata_*/inodeplane_* 观察面;
+    leaked_blk_runs / leaked_inodes（见 §4.1 的修复半边出参）;
     total_bad() 求和 */ };
 struct audit_name_data_tree_t { /* 目录名字数据面映射树（每目录 transient）*/ };
 struct audit_inode_data_tree_t{ /* 全局 inode 数据面映射树（全盘一份 transient）*/ };
@@ -110,6 +111,22 @@ struct audit_walk_tree_t   { /* leaves / leaf_depth / records_total（每树 tra
 `[AUDIT][BAD*|BAD_NAMEDATA|BAD_INODEPLANE]`、`[AUDIT][MULTI_REF|MULTI_CLAIM]`、
 `[AUDIT][UNPROT_BLK|LEAK_BLK]`（区间）、`[AUDIT][UNPROT_INO|LEAK_INO]`、
 `[AUDIT][NAMEDATA_SUM]`、`[AUDIT][INODEPLANE_SUM]`、`[AUDIT][SUM]`。
+
+### 4.1 修复半边（`tools/rfs_fsck`，2026-11-10）
+
+审计本体**永远只读**；它只顺带把回收靶子填进 report：
+
+```cpp
+std::vector<std::pair<uint64_t,uint64_t>> leaked_blk_runs;  /* 位图亮 ∧ 不可达，升序合并 */
+std::vector<uint64_t>                     leaked_inodes;    /* 已分配 ∧ 不可达 */
+```
+
+`tools/rfs_fsck` 消费这两个字段：**只读挂载**判定 → 结构面守门（btree / inode /
+namedata / inodeplane / xattr / multi_ref / multi_claim / unprotected 全 0 才放行，
+否则拒绝且零写盘）→ **rw 挂载**执行 `block_free` / `inode_free` → `all_sycn` 落盘
+→ 同会话复验（leaked=0 / unprotected=0）。语义依据：§9 翻转写序的崩溃窗口
+（位图先亮、inode 未翻）= 孤儿块，回收安全；结构面不净时 DFS 有盲区，误回收会
+摧毁活数据，故宁拒绝。
 
 ---
 

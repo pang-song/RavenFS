@@ -188,6 +188,14 @@ add_executable(ravenfs_juv_idp_wring
 )
 target_link_libraries(ravenfs_juv_idp_wring PRIVATE ravenfs_juvenile)
 
+# v2.0 泄露回收靶场（2026-11-10）：配合 tools/rfs_fsck 的镜像级 E2E——
+# create 造孤儿块 + 孤儿 inode（活文件作对照）→ 工具回收 → verify 内容/审计全净。
+add_executable(ravenfs_juv_fsck
+    test_fsck.cpp
+    ${CPU_ID_STUB}
+)
+target_link_libraries(ravenfs_juv_fsck PRIVATE ravenfs_juvenile)
+
 # 2026-10-04 新树版分片分配器原型可靠性压测（只增测试，不改生产代码）：
 #   slice 级：mgr_slice_t 单线程随机+对抗（影子账本全量对账，ops ≥ 2e5）
 add_executable(ravenfs_stress_fs_allocator_slice

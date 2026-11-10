@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 class RavenFS_juvenile;   /* 前置：ctx 只持指针 */
@@ -125,6 +126,15 @@ struct audit_walk_report_t {
     uint64_t unprotected_ino = 0;    /* 可达 ∧ inode 数据面标空 → 没有被保护（悬挂引用） */
     uint64_t leaked_blk = 0;         /* 块位图亮 ∧ 不可达 → 疑似泄露 */
     uint64_t leaked_ino = 0;         /* inode 数据面已分配 ∧ 不可达 → 疑似泄露（孤儿） */
+
+    /* ── fsck 回收靶子（审计顺带收集；只读，不进 total_bad）──
+     * 审计本身永不修复；本清单供 tools/rfs_fsck 消费：
+     *   leaked_blk_runs = 位图亮 ∧ DFS 不可达的**连续块区间**（升序、已合并）；
+     *   leaked_inodes   = 已分配但不可达的 inode 编号（升序）。
+     * 只在「结构面全净 ∧ unprotected=0」时才是可信靶子——守门责任在消费方
+     * （dfs 漫游有盲区时会把活块误判为泄露，故使用方必须先验结构面）。 */
+    std::vector<std::pair<uint64_t, uint64_t>> leaked_blk_runs;
+    std::vector<uint64_t> leaked_inodes;
 
     uint64_t total_bad() const {
         return btree_bad + inode_bad + namedata_bad + inodeplane_bad + xattr_bad +

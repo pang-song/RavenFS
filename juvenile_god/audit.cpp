@@ -808,7 +808,7 @@ result_code_t RavenFS_juvenile::audit_dfs_root(audit_walk_report_t *rep, FILE *o
             const bool reach = ctx.ino_test(inum);
             const bool lit   = inode_test(inum);
             if (reach == lit) continue;
-            if (reach) ctx.rep.unprotected_ino++; else ctx.rep.leaked_ino++;
+            if (reach) ctx.rep.unprotected_ino++; else { ctx.rep.leaked_ino++; ctx.rep.leaked_inodes.push_back(inum); }
             if (!reach) {  /* 泄露 inode 逐条打印（量通常极小） */
                 /* 直接逐条打印 inode（量通常极小） */
                 audit_logf(ctx, "LEAK_INO", "inode %llu 已分配但不可达（疑似泄露/孤儿）",
@@ -833,6 +833,9 @@ result_code_t RavenFS_juvenile::audit_dfs_root(audit_walk_report_t *rep, FILE *o
         };
         print_runs("UNPROT_BLK", "没有被保护（可达 ∧ 位图暗）", run_unprot);
         print_runs("LEAK_BLK",   "疑似泄露（位图亮 ∧ 不可达）", run_leak);
+
+        /* 回收靶子出参（只读审计顺带收集；修复归 tools/rfs_fsck，本函数不写盘） */
+        ctx.rep.leaked_blk_runs = std::move(run_leak);
     }
 
     audit_logf(ctx, "NAMEDATA_SUM",

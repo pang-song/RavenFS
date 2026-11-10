@@ -358,7 +358,7 @@ else                                // extent：data_root = 区段 B+tree 根块
 - 写洞 / 打洞产生块级洞 → extent。
 - truncate 缩小保持 >160 态（direct 释放尾块 / extent 删尾段）；truncate 缩至 ≤160 → **强制回迁 inline**（读回 + 释放数据块与树 + 复位 data_root）。
 - extent → direct：不做主动迁移，但**提交期允许「出口缩水」**：根叶 && 严格单条 && 覆盖 `[0, ceil(size))` → 缩 direct（先 inode 后 free 旧根，孤儿语义）。
-- **翻转写序（统一）**：位图亮灯 → 数据块/树节点落盘 → **inode 字段翻转**（`data_root`/`direct`/`size` 同一次写 = 提交点）；崩溃窗口 = 孤儿块（fsck 回收）；**禁止先翻 inode**。
+- **翻转写序（统一）**：位图亮灯 → 数据块/树节点落盘 → **inode 字段翻转**（`data_root`/`direct`/`size` 同一次写 = 提交点）；崩溃窗口 = 孤儿块（`tools/rfs_fsck` 回收）；**禁止先翻 inode**。
 
 **区段树内部节点**：`extent_hint_t { key:u64（子树最大开边界）; sub_node_ptr:ptr_in_idx }`（16B）。
 
@@ -726,7 +726,9 @@ CLI：`mkfs.ravenfs --v2.0 [-f]`；`--inode-ratio/--inode-count` 在 v2.0 下被
 | `tests/header_selfcheck_v20.cpp`（尺寸/offset/契约常量/坐标恒等/位域断言） | ✅ |
 | god `RavenFS_juvenile`（挂载/读写/分配/落盘/tree 重挂载/audit v2.0） | ✅ 落地并全测全绿 |
 | ko（`super.c` / `inode_cache.c` / `allocator_adapter.c`） | ⬜ 待办 |
-| `tools/rfs_trim` / `rfs_compact` / `bitmap_hotspot` / `check_super.py` | ⬜ 待办（`rfs_compact` 仍用废接口） |
+| `tools/rfs_trim` / `bitmap_hotspot` / `check_super.py` | ⬜ 待办 |
+| `tools/rfs_compact`（综合压实器：拧水 → DIR fr+名字面 / 文件三档门） | ✅ 落地并镜像实测 |
+| `tools/rfs_fsck`（泄露回收：只读判定 → 结构面守门 → 回收 + 复验） | ✅ 落地并镜像实测 |
 | `bitmap_slices.{hpp,cpp}` / `_v2` | 已从构建移出（待删文件本体） |
 
 ---
