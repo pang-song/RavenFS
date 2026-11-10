@@ -7,6 +7,9 @@
  *   · apply 搬迁后 extent 收敛（碎裂 run → 单条；稠密文件 → direct）；
  *   · **洞保持洞**（稀疏语义不变）、数据内容逐字节一致；
  *   · max_move_blocks 超限 → 跳过（不动）；
+ *   · **三道门（2026-11-10）**：门0 稀疏默认整文件零扰动（skip_sparse=false 退回
+ *     旧行为）/ 门B 小文件尺寸封顶拦截+放行 / 门C 大文件按平均段长拦截+放行 /
+ *     零搬数融合与坍缩**不经门**（J：avg 2MB 被门C拦搬迁仍须融合）；
  *   · 全盘 audit bad=0。
  *
  * 造碎片手法：A 写 [0,2) → direct；B 写 [0,2) 占住 A 的物理尾邻；A 再写 [2,4)
@@ -213,6 +216,176 @@ int main(int argc, char **argv) {
         return g_fail ? 1 : 0;
     }
 
+    /* ══════════ 三道门（2026-11-10 定案：TBW/时间预算）══════════ */
+
+    /* ── 门B/C 小文件 L：收紧双门拦截 → 默认门放行搬迁 ── */
+    {
+        const char *L = "cmpL", *Bl = "blkL";
+        CHECK(fs.root_dir_insert_dentry(L, INODE_TYPE_REGULAR) == RC_OK, "create L");
+        CHECK(fs.root_dir_insert_dentry(Bl, INODE_TYPE_REGULAR) == RC_OK, "create blkL");
+        uint64_t iL = 0, iBl = 0;
+        CHECK(fs.dir_lookup(fs.root_inum, L, &iL) == RC_OK, "lookup L");
+        CHECK(fs.dir_lookup(fs.root_inum, Bl, &iBl) == RC_OK, "lookup blkL");
+        std::vector<uint8_t> l0(2 * BLK), l1(2 * BLK), bl(2 * BLK);
+        fill(l0, 0x10); fill(l1, 0x12); fill(bl, 0x11);
+        CHECK(fs.direct_file_pwrite(iL, 0, l0.size(), l0.data()) == RC_OK, "L w0");
+        CHECK(fs.direct_file_pwrite(iBl, 0, bl.size(), bl.data()) == RC_OK, "blkL w0");
+        CHECK(fs.direct_file_pwrite(iL, 2 * BLK, l1.size(), l1.data()) == RC_OK, "L w1");
+        shape_t sL = get_shape(fs, iL);
+        CHECK(!sL.direct && sL.recs.size() == 2, "L fragmented 2 recs (%zu)", sL.recs.size());
+        if (sL.recs.size() == 2)
+            CHECK(RFS_PTR_ADDR(sL.recs[0].block_base) + 2 != RFS_PTR_ADDR(sL.recs[1].block_base),
+                  "L phys gap");
+
+        {   /* 收紧 max_file_bytes / max_avg_run_bytes → 门B/C 双拦 */
+            file_compact_opts_t o{}; o.dry_run = false;
+            o.max_file_bytes = 4096; o.max_avg_run_bytes = 4096;
+            file_compact_report_t r{};
+            CHECK(fs.regular_file_compact(iL, o, &r) == RC_OK, "L gated rc");
+            CHECK(!r.wrote && r.runs_gated == 1 && r.runs_relocated == 0,
+                  "L denied by caps (gated=%llu move=%llu)",
+                  (unsigned long long)r.runs_gated, (unsigned long long)r.runs_relocated);
+            CHECK(get_shape(fs, iL).recs.size() == 2, "L untouched while gated");
+        }
+        {   /* 默认门（1 MiB）→ 16KB 放行 */
+            file_compact_opts_t o{}; o.dry_run = false;
+            file_compact_report_t r{};
+            CHECK(fs.regular_file_compact(iL, o, &r) == RC_OK, "L apply rc");
+            CHECK(r.wrote && r.became_direct && r.runs_relocated == 1,
+                  "L moved by default gates (wrote=%d direct=%d move=%llu)",
+                  (int)r.wrote, (int)r.became_direct, (unsigned long long)r.runs_relocated);
+            juv_flush(fs);
+            CHECK(get_shape(fs, iL).direct, "L now direct");
+            std::vector<uint8_t> got(4 * BLK);
+            CHECK(pread_exact(fs, iL, 0, got), "L pread");
+            std::vector<uint8_t> want = l0; want.insert(want.end(), l1.begin(), l1.end());
+            CHECK(got == want, "L content intact");
+        }
+    }
+
+    /* ── 门C 大文件 H（3 MB / 2 条 / 平均段长 1.5 MB ≥ 1 MiB）：默认拦 → 关门放行 ── */
+    {
+        const char *H = "cmpH", *Bh = "blkH";
+        CHECK(fs.root_dir_insert_dentry(H, INODE_TYPE_REGULAR) == RC_OK, "create H");
+        CHECK(fs.root_dir_insert_dentry(Bh, INODE_TYPE_REGULAR) == RC_OK, "create blkH");
+        uint64_t iH = 0, iBh = 0;
+        CHECK(fs.dir_lookup(fs.root_inum, H, &iH) == RC_OK, "lookup H");
+        CHECK(fs.dir_lookup(fs.root_inum, Bh, &iBh) == RC_OK, "lookup blkH");
+        std::vector<uint8_t> h0(512 * BLK), h1(256 * BLK), bh(2 * BLK);
+        fill(h0, 0x20); fill(h1, 0x22); fill(bh, 0x21);
+        CHECK(fs.direct_file_pwrite(iH, 0, h0.size(), h0.data()) == RC_OK, "H w0 2MB");
+        CHECK(fs.direct_file_pwrite(iBh, 0, bh.size(), bh.data()) == RC_OK, "blkH w0");
+        CHECK(fs.direct_file_pwrite(iH, 512 * BLK, h1.size(), h1.data()) == RC_OK, "H w1 1MB");
+        shape_t sH = get_shape(fs, iH);
+        CHECK(!sH.direct && sH.recs.size() == 2, "H 2 recs (%zu)", sH.recs.size());
+        if (sH.recs.size() == 2)
+            CHECK(RFS_PTR_ADDR(sH.recs[0].block_base) + 512 != RFS_PTR_ADDR(sH.recs[1].block_base),
+                  "H phys gap");
+
+        {   /* 默认门：3MB > 1MiB 且 avg = 1.5MB ≥ 1MiB → 拦 */
+            file_compact_opts_t o{}; o.dry_run = false;
+            file_compact_report_t r{};
+            CHECK(fs.regular_file_compact(iH, o, &r) == RC_OK, "H gated rc");
+            CHECK(!r.wrote && r.runs_gated == 1 && r.runs_relocated == 0,
+                  "H denied by 门C (gated=%llu)", (unsigned long long)r.runs_gated);
+            CHECK(r.records_before == 2 && r.records_after == 2, "H recs unchanged");
+        }
+        {   /* 关门（max_file_bytes=0）→ 旧全搬行为 */
+            file_compact_opts_t o{}; o.dry_run = false; o.max_file_bytes = 0;
+            file_compact_report_t r{};
+            CHECK(fs.regular_file_compact(iH, o, &r) == RC_OK, "H open-gate rc");
+            CHECK(r.wrote && r.became_direct && r.runs_relocated == 1,
+                  "H moved when gate open (wrote=%d direct=%d)", (int)r.wrote, (int)r.became_direct);
+            juv_flush(fs);
+            CHECK(get_shape(fs, iH).direct, "H now direct");
+            std::vector<uint8_t> g0(512 * BLK), g1(256 * BLK);
+            CHECK(pread_exact(fs, iH, 0, g0) && g0 == h0, "H content0 intact");
+            CHECK(pread_exact(fs, iH, 512 * BLK, g1) && g1 == h1, "H content1 intact");
+        }
+    }
+
+    /* ── 门C 放行 K（1.125 MB > 1 MiB 但 9 条 / 平均段长 128 KB < 1 MiB）── */
+    {
+        const char *K = "cmpK", *Bk = "blkK";
+        CHECK(fs.root_dir_insert_dentry(K, INODE_TYPE_REGULAR) == RC_OK, "create K");
+        CHECK(fs.root_dir_insert_dentry(Bk, INODE_TYPE_REGULAR) == RC_OK, "create blkK");
+        uint64_t iK = 0, iBk = 0;
+        CHECK(fs.dir_lookup(fs.root_inum, K, &iK) == RC_OK, "lookup K");
+        CHECK(fs.dir_lookup(fs.root_inum, Bk, &iBk) == RC_OK, "lookup blkK");
+        for (int i = 0; i < 9; i++) {
+            std::vector<uint8_t> kc(32 * BLK), bc(2 * BLK);
+            fill(kc, (uint8_t)(0x30 + i)); fill(bc, 0x3F);
+            CHECK(fs.direct_file_pwrite(iK, (uint64_t)i * 32 * BLK, kc.size(), kc.data()) == RC_OK,
+                  "K w%d", i);
+            CHECK(fs.direct_file_pwrite(iBk, (uint64_t)i * 2 * BLK, bc.size(), bc.data()) == RC_OK,
+                  "blkK w%d", i);
+        }
+        shape_t sK = get_shape(fs, iK);
+        CHECK(!sK.direct && sK.recs.size() == 9, "K 9 recs (%zu)", sK.recs.size());
+
+        file_compact_opts_t o{}; o.dry_run = false;
+        file_compact_report_t r{};
+        CHECK(fs.regular_file_compact(iK, o, &r) == RC_OK, "K apply rc");
+        CHECK(r.wrote && r.became_direct && r.runs_relocated == 1 && r.runs_gated == 0,
+              "K moved by 门C severity (wrote=%d direct=%d gated=%llu)",
+              (int)r.wrote, (int)r.became_direct, (unsigned long long)r.runs_gated);
+        juv_flush(fs);
+        CHECK(get_shape(fs, iK).direct, "K now direct");
+        std::vector<uint8_t> gk(32 * BLK);
+        fill(gk, 0x38);
+        CHECK(pread_exact(fs, iK, 8 * 32 * BLK, gk) && gk == std::vector<uint8_t>(32 * BLK, 0x38),
+              "K content intact");
+    }
+
+    /* ── 零搬数不经门：J 物理连续双条（avg 2 MB 会被门C拦搬迁）→ 融合仍须发生 ── */
+    {
+        const char *J = "cmpJ";
+        CHECK(fs.root_dir_insert_dentry(J, INODE_TYPE_REGULAR) == RC_OK, "create J");
+        uint64_t iJ = 0;
+        CHECK(fs.dir_lookup(fs.root_inum, J, &iJ) == RC_OK, "lookup J");
+        uint64_t jseg = fs.block_alloc_hard(1024, 1);
+        CHECK(jseg != PTR_INVALID, "J seg alloc");
+        std::vector<uint8_t> jbuf(1024 * BLK);
+        for (size_t b = 0; b < 1024; b++)
+            memset(jbuf.data() + b * BLK, (int)(b & 0xFF), BLK);
+        CHECK(fs.write_buff(jseg, 1024, jbuf.data()) == RC_OK, "J seg write");
+        std::vector<extent_t> jrecs(2);
+        jrecs[0].fblkbase = 0;   jrecs[0].length = 512;
+        RFS_PTR_SET_ADDR(jrecs[0].block_base, jseg);
+        jrecs[1].fblkbase = 512; jrecs[1].length = 512;
+        RFS_PTR_SET_ADDR(jrecs[1].block_base, jseg + 512);
+        uint64_t jroot = 0;
+        CHECK(fs.extent_build_tree(iJ, jrecs, jroot) == RC_OK, "J build tree");
+        {
+            InodeSession s(fs.inode_io, iJ);
+            CHECK(s.inode != nullptr, "J inode session");
+            RFS_INO1_SET_DIRECT(*s.inode, 0);
+            s.inode->data_root = jroot;
+            s.inode->size = 1024 * BLK;
+            s.dirty();
+        }
+        juv_flush(fs);
+        shape_t sJ = get_shape(fs, iJ);
+        CHECK(!sJ.direct && sJ.recs.size() == 2, "J 2 recs (%zu)", sJ.recs.size());
+
+        file_compact_opts_t o{}; o.dry_run = false;   /* 默认门：avg = 2MB ≥ 1MiB */
+        file_compact_report_t r{};
+        CHECK(fs.regular_file_compact(iJ, o, &r) == RC_OK, "J fuse rc");
+        CHECK(r.runs_fused == 1 && r.blocks_moved == 0,
+              "J zero-copy fuse despite gate (fuse=%llu moved=%llu gated=%llu)",
+              (unsigned long long)r.runs_fused, (unsigned long long)r.blocks_moved,
+              (unsigned long long)r.runs_gated);
+        CHECK(r.became_direct && r.wrote, "J fused → direct");
+        juv_flush(fs);
+        CHECK(get_shape(fs, iJ).direct, "J now direct");
+        std::vector<uint8_t> gj(1024 * BLK);
+        CHECK(pread_exact(fs, iJ, 0, gj), "J pread");
+        bool jok = gj.size() == jbuf.size();
+        for (size_t b = 0; jok && b < 1024; b++)
+            if (gj[b * BLK] != (uint8_t)(b & 0xFF)) jok = false;
+        CHECK(jok, "J content intact");
+    }
+
     /* ── A dry-run：应识别 1 run / 2→1 / 将搬 4 块 / 将降 direct ── */
     {
         file_compact_opts_t o{};
@@ -279,10 +452,23 @@ int main(int argc, char **argv) {
         CHECK(pread_exact(fs, iG, 0, gg) && gg == g0, "G content intact");
     }
 
-    /* max_move 超限 → 跳过，不动 */
+    /* ── 门0：C 带洞（稀疏）→ 默认整文件零扰动 ── */
+    {
+        file_compact_opts_t o{};
+        o.dry_run = false;                        /* skip_sparse 默认 true */
+        file_compact_report_t r{};
+        CHECK(fs.regular_file_compact(iC, o, &r) == RC_OK, "C sparse-gate rc");
+        CHECK(r.skipped_sparse && !r.wrote, "C 门0 hit (skipped=%d wrote=%d)",
+              (int)r.skipped_sparse, (int)r.wrote);
+        CHECK(r.runs_relocated == 0 && r.runs_gated == 0, "C 门0 不进 run 计划");
+        CHECK(get_shape(fs, iC).recs.size() == 3, "C untouched by 门0");
+    }
+
+    /* max_move 超限 → 跳过，不动（门0 关：C 稀疏，专测 cap 语义） */
     {
         file_compact_opts_t o{};
         o.dry_run = false;
+        o.skip_sparse = false;
         o.max_move_blocks = 1;      /* run1 len=4 > 1 → skip */
         file_compact_report_t r{};
         CHECK(fs.regular_file_compact(iC, o, &r) == RC_OK, "C capped rc");
@@ -292,10 +478,11 @@ int main(int argc, char **argv) {
         CHECK(s2.recs.size() == 3, "C capped untouched");
     }
 
-    /* apply：run1 搬合、run2 保留、洞保留 */
+    /* apply：run1 搬合、run2 保留、洞保留（门0 关：专测稀疏洞保持语义） */
     {
         file_compact_opts_t o{};
         o.dry_run = false;
+        o.skip_sparse = false;
         file_compact_report_t r{};
         CHECK(fs.regular_file_compact(iC, o, &r) == RC_OK, "C apply rc");
         CHECK(r.wrote, "C apply wrote");

@@ -47,8 +47,10 @@ struct stats_t {
     uint64_t extent_files = 0;
     uint64_t records_before = 0, records_after = 0;
     uint64_t runs_total = 0, runs_fused = 0, runs_relocated = 0, runs_skipped = 0;
+    uint64_t runs_gated = 0;
     uint64_t blocks_moved = 0;
     uint64_t compacted = 0, became_direct = 0, direct_swept = 0, failed = 0;
+    uint64_t sparse_skipped = 0;
 };
 
 static const char *rc_name(result_code_t rc) {
@@ -81,6 +83,13 @@ static void process_file(RavenFS_juvenile &fs, uint64_t inum, bool apply,
     }
     if (rep.records_before == 0) return;   /* inline / direct / 空：非 extent 碎片 */
 
+    /* 门0：稀疏整文件跳过（零写）——单独计数，不进记录/搬联合计 */
+    if (rep.skipped_sparse) {
+        st.extent_files++;
+        st.sparse_skipped++;
+        return;
+    }
+
     /* ── 最后一步：单 run（单条整域）→ 落 direct ──
      * 压缩原语内已内联一次；这里再作**显式收口**（幂等）：覆盖「只搬数未坍缩」
      * 的边界，保证工具出口不变式 = 稠密单 run 文件必为 direct。 */
@@ -101,17 +110,20 @@ static void process_file(RavenFS_juvenile &fs, uint64_t inum, bool apply,
     st.runs_fused     += rep.runs_fused;
     st.runs_relocated += rep.runs_relocated;
     st.runs_skipped   += rep.runs_skipped;
+    st.runs_gated     += rep.runs_gated;
     st.blocks_moved   += rep.blocks_moved;
     if (rep.became_direct) st.became_direct++;
     if (rep.wrote)         st.compacted++;
 
-    if (rep.runs_relocated || rep.runs_fused || rep.runs_skipped || rep.became_direct) {
+    if (rep.runs_relocated || rep.runs_fused || rep.runs_skipped ||
+        rep.runs_gated || rep.became_direct) {
         printf("  ino=%-8llu size=%-12llu recs %llu→%llu  runs=%llu "
-               "(fuse=%llu move=%llu skip=%llu)  moved=%llu blk%s\n",
+               "(fuse=%llu move=%llu skip=%llu gated=%llu)  moved=%llu blk%s\n",
                (unsigned long long)rep.inum, (unsigned long long)rep.size,
                (unsigned long long)rep.records_before, (unsigned long long)rep.records_after,
                (unsigned long long)rep.runs_total, (unsigned long long)rep.runs_fused,
                (unsigned long long)rep.runs_relocated, (unsigned long long)rep.runs_skipped,
+               (unsigned long long)rep.runs_gated,
                (unsigned long long)rep.blocks_moved,
                rep.became_direct ? "  [→direct]" : "");
     }
@@ -200,7 +212,9 @@ static linux_userspace_mount_t make_mount(const char *path, bool readonly) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <device|image> [--apply] [--audit] [--max-move-blocks N] [--no-direct]\n"
-                        "  (默认 dry-run：只读挂载、扫描报告，不写盘)\n", argv[0]);
+                        "       [--max-file-bytes N] [--max-avg-run-bytes N] [--no-sparse-skip]\n"
+                        "  (默认 dry-run：只读挂载、扫描报告，不写盘)\n"
+                        "  三道门默认开：稀疏跳过 / >max-file-bytes 按平均段长放行；0 = 关门回退全搬)\n", argv[0]);
         return 2;
     }
     bool apply = false, do_audit = false;
@@ -212,9 +226,16 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--apply")) apply = true;
         else if (!strcmp(argv[i], "--audit")) do_audit = true;
         else if (!strcmp(argv[i], "--no-direct")) opts.collapse_direct = false;
+        else if (!strcmp(argv[i], "--no-sparse-skip")) opts.skip_sparse = false;
         else if (!strcmp(argv[i], "--max-move-blocks")) {
             if (i + 1 >= argc) { fprintf(stderr, "missing value for --max-move-blocks\n"); return 2; }
             opts.max_move_blocks = strtoull(argv[++i], nullptr, 0);
+        } else if (!strcmp(argv[i], "--max-file-bytes")) {
+            if (i + 1 >= argc) { fprintf(stderr, "missing value for --max-file-bytes\n"); return 2; }
+            opts.max_file_bytes = strtoull(argv[++i], nullptr, 0);
+        } else if (!strcmp(argv[i], "--max-avg-run-bytes")) {
+            if (i + 1 >= argc) { fprintf(stderr, "missing value for --max-avg-run-bytes\n"); return 2; }
+            opts.max_avg_run_bytes = strtoull(argv[++i], nullptr, 0);
         } else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 2; }
     }
 
@@ -224,6 +245,11 @@ int main(int argc, char **argv) {
     printf(" mode  : %s   max_move_blocks=%llu\n",
            apply ? "DEFRAG(apply)" : "DEFRAG(dry-run)",
            (unsigned long long)opts.max_move_blocks);
+    printf(" gates : sparse=%s  max_file_bytes=%llu  max_avg_run_bytes=%llu%s\n",
+           opts.skip_sparse ? "skip" : "OFF",
+           (unsigned long long)opts.max_file_bytes,
+           (unsigned long long)opts.max_avg_run_bytes,
+           (opts.max_file_bytes == 0 && opts.max_avg_run_bytes == 0) ? "  [关门=全搬旧行为]" : "");
     printf("════════════════════════════════════════════════════════\n");
 
     uint64_t rc = 0;
@@ -251,10 +277,14 @@ int main(int argc, char **argv) {
            apply ? "实收省" : "可省",
            (unsigned long long)(st.records_before > st.records_after
                                 ? st.records_before - st.records_after : 0));
-    printf(" runs 总=%llu  零搬融合=%llu  搬迁=%llu  跳过=%llu  搬数=%llu 块%s\n",
+    printf(" runs 总=%llu  零搬融合=%llu  搬迁=%llu  跳过=%llu  门控拦截=%llu  搬数=%llu 块%s\n",
            (unsigned long long)st.runs_total, (unsigned long long)st.runs_fused,
            (unsigned long long)st.runs_relocated, (unsigned long long)st.runs_skipped,
+           (unsigned long long)st.runs_gated,
            (unsigned long long)st.blocks_moved, apply ? "" : "（将搬）");
+    if (st.sparse_skipped)
+        printf(" 门0 稀疏整文件跳过=%llu（零写；--no-sparse-skip 可关）\n",
+               (unsigned long long)st.sparse_skipped);
     if (apply) {
         printf(" 实际提交文件=%llu   降 direct=%llu（其中最后一步收口=%llu）   失败=%llu\n",
                (unsigned long long)st.compacted, (unsigned long long)st.became_direct,

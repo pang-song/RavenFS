@@ -5,6 +5,9 @@
  * 与 regular_file_compact 声明。要点：
  *   · 以「逻辑 run」为单位：run 内物理断裂 → 搬到新连续段；run 内物理连续 →
  *     零搬数融合；**洞不碰**（稀疏语义不变）。
+ *   · 选择门控（三道门，2026-11-10）：门0 稀疏整文件不动 / 门B ≤max_file_bytes
+ *     无条件搬 / 门C 超限者按平均物理段长放行——只拦「真搬数」，融合与坍缩
+ *     direct 不经门（零数据写）；动机 = TBW/时间预算，见 hpp 契约。
  *   · 先分配新段 + 拷数 → 建**全新**树（extent_build_tree；旧树全程只读）→
  *     inode 一次写（唯一提交点）→ 回收被搬 run 的旧数据 + 旧树节点。
  *   · 崩溃窗口全是孤儿（fsck 收）；提交前旧态零扰动。
@@ -88,12 +91,29 @@ result_code_t RavenFS_juvenile::regular_file_compact(uint64_t inode_idx,
     if (out) out->records_before = recs.size();
     if (recs.empty()) return RC_OK;   /* 无数据记录：不建空树（结构畸形归 audit） */
 
-    /* 记录合法性防御（phys 无效 / 零长 → 拒绝，防乱搬乱 free） */
+    /* 记录合法性防御（phys 无效 / 零长 → 拒绝，防乱搬乱 free）+ 真实占用合计 */
+    uint64_t real_blocks = 0;
     for (const extent_t &e : recs)
         if (RFS_PTR_ADDR(e.block_base) == PTR_INVALID_52 || e.length == 0)
             return RC_ERR_STATE;
+        else
+            real_blocks += e.length;
+    const uint64_t real_bytes = real_blocks * FS_BLOCK;
 
-    /* ── 3. 归并成逻辑 run ── */
+    /* ── 3. 三道门（门0 稀疏硬排除 + 门B/C 迁移许可）──
+     * 只约束「真搬数」；融合/坍缩等零搬数路径不经过此许可（见 hpp 契约）。 */
+    if (opts.skip_sparse && fsize > real_bytes + FS_BLOCK - 1) {
+        if (out) out->skipped_sparse = true;   /* records_before 已在收集段计入 */
+        return RC_OK;                 /* 门0：整文件零扰动（含 dry_run 同样报命中） */
+    }
+    bool allow_move = true;
+    if (opts.max_file_bytes != 0 && fsize > opts.max_file_bytes) {
+        /* 门C：平均物理连续段长（字节）= 顺序读 seek 密度；≥ 上限 = 不值得重写 */
+        const uint64_t avg_run_bytes = real_bytes / recs.size();
+        allow_move = (opts.max_avg_run_bytes == 0 || avg_run_bytes < opts.max_avg_run_bytes);
+    }
+
+    /* ── 4. 归并成逻辑 run ── */
     std::vector<fc_run_t> runs;
     for (const extent_t &c : recs) {
         if (!runs.empty() && runs.back().fblkbase + runs.back().len == c.fblkbase) {
@@ -109,7 +129,7 @@ result_code_t RavenFS_juvenile::regular_file_compact(uint64_t inode_idx,
     }
     if (out) out->runs_total = runs.size();
 
-    /* ── 4. 规划：每 run → 单条（融合/搬迁/保留，逐 run 尽力）── */
+    /* ── 5. 规划：每 run → 单条（融合/搬迁/保留，逐 run 尽力）── */
     std::vector<extent_t> new_recs;
     new_recs.reserve(runs.size());
     std::vector<extent_t> moved_new;   /* 已搬 run 的新记录（建树失败回滚清单） */
@@ -137,6 +157,13 @@ result_code_t RavenFS_juvenile::regular_file_compact(uint64_t inode_idx,
             new_recs.push_back(nr);
             if (out) out->runs_fused++;
             any_change = true;
+            continue;
+        }
+
+        /* 门B/C 拦截：超门文件的断裂 run 保留原记录（融合/坍缩不受此限） */
+        if (!allow_move) {
+            if (out) out->runs_gated++;
+            for (const extent_t &e : r.recs) new_recs.push_back(e);
             continue;
         }
 
@@ -203,7 +230,7 @@ result_code_t RavenFS_juvenile::regular_file_compact(uint64_t inode_idx,
 
     if (out) out->records_after = new_recs.size();
 
-    /* ── 5. 收敛判定：结果单条且整域覆盖 [0, ceil(size/4K)) → direct ── */
+    /* ── 6. 收敛判定：结果单条且整域覆盖 [0, ceil(size/4K)) → direct ── */
     const uint64_t size_ceil = (fsize + FS_BLOCK - 1) / FS_BLOCK;
     bool make_direct = false;
     uint64_t direct_base = 0;
@@ -229,7 +256,7 @@ result_code_t RavenFS_juvenile::regular_file_compact(uint64_t inode_idx,
         return rc;
     }
 
-    /* ── 6. 建态：全新树 / direct（失败 = 还新块，旧态零扰动）── */
+    /* ── 7. 建态：全新树 / direct（失败 = 还新块，旧态零扰动）── */
     uint64_t new_root = PTR_INVALID;
     if (!make_direct) {
         result_code_t rc = extent_build_tree(inode_idx, new_recs, new_root);
@@ -240,7 +267,7 @@ result_code_t RavenFS_juvenile::regular_file_compact(uint64_t inode_idx,
         }
     }
 
-    /* ── 7. 提交点：inode 一次写（data_root / direct 位）── */
+    /* ── 8. 提交点：inode 一次写（data_root / direct 位）── */
     {
         InodeSession s(inode_io, inode_idx);
         if (!s.inode) {
@@ -259,7 +286,7 @@ result_code_t RavenFS_juvenile::regular_file_compact(uint64_t inode_idx,
         s.dirty();
     }
 
-    /* ── 8. 提交后回收（尽力而为；失败 = 孤儿，fsck 收）──
+    /* ── 9. 提交后回收（尽力而为；失败 = 孤儿，fsck 收）──
      * 只 free **被搬 run 的旧数据**（保留/融合 run 的块仍被新态引用，绝不 free）。 */
     for (const extent_t &e : old_moved)
         block_free(RFS_PTR_ADDR(e.block_base), e.length);

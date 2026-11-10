@@ -118,19 +118,37 @@ namespace ravenfs_juvenile_god_ctrl_words_bits{
  * 受理：`INODE_TYPE_REGULAR` 与 `INODE_TYPE_SOFT_SYM`；inline / direct 态直接 no-op。
  * 部分失败：**逐 run 尽力**——某 run 分配不到 / 超 max_move_blocks → 跳过该 run，
  *   其余照搬照提（文件仍改善），报表逐 run 计数。
+ *
+ * ── 选择门控（三道门，2026-11-10 设计方定案；动机 = TBW/时间预算）──
+ * 只拦「**真搬数**」（迁移断裂 run）；零搬数路径永不受门控：
+ *   · 门0 skip_sparse  ：稀疏文件（size > Σ记录字节 + 1 块取整余量）整文件不动
+ *     —— direct 形态无块级空洞（§9），压了也不能降 direct，纯烧写放大；
+ *   · 门B max_file_bytes：真实尺寸 ≤ 上限的断裂文件无条件搬（小文件占文件数大头、
+ *     字节零头——默认 1 MiB 封顶全量搬也只 ~0.5 GB）；
+ *   · 门C max_avg_run_bytes：超门B者按严重度——`Σ记录字节/记录数`（= 平均物理
+ *     连续段长，顺序读 seek 密度的直接度量）< 上限才搬；段长已 ≥1 MiB 的大文件
+ *     读本来就近似顺序，94 GB 级重写换几个树查找不值。
+ * 两个上限 0 = 关门（回退「无脑全搬」旧行为）。融合（phys 链连续 → 零搬数并条）
+ * 与坍缩 direct（单条整域 → 翻 ctl 位）**不经过门控**——它们不产生数据写。
  * ═══════════════════════════════════════════════════════════════════ */
 struct file_compact_opts_t {
     bool     dry_run         = true;   /* 只规划不写（工具 dry-run 默认） */
     uint64_t max_move_blocks = 0;      /* 单 run 搬数上限（块）；0 = 不限 */
     bool     collapse_direct = true;   /* 收敛成单条整域时落 direct（顺带修 D-6） */
+    /* 三道门（见上方契约；默认开 = TBW 预算策略，0 = 关门回退旧行为） */
+    bool     skip_sparse     = true;   /* 门0：稀疏整文件不动（命中报 skipped_sparse） */
+    uint64_t max_file_bytes  = 1048576;    /* 门B：≤ 此尺寸才无条件搬；0 = 不限 */
+    uint64_t max_avg_run_bytes = 1048576;  /* 门C：超门B者按平均段长放行；0 = 不限 */
 };
 struct file_compact_report_t {
     uint64_t inum = 0, size = 0;
     uint64_t records_before = 0, records_after = 0;
     uint64_t runs_total = 0, runs_fused = 0, runs_relocated = 0, runs_skipped = 0;
+    uint64_t runs_gated = 0;           /* 门B/C 拦截（保留未搬）的 run 数 */
     uint64_t blocks_moved = 0;         /* dry_run 时为「将搬」估计 */
     bool     became_direct = false;    /* 提交后（或 dry_run 将）落 direct */
     bool     wrote = false;            /* 是否真提交 */
+    bool     skipped_sparse = false;   /* 门0 命中：整文件零扰动返回 */
 };
 
 class RavenFS_juvenile {

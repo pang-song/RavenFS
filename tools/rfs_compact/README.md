@@ -20,6 +20,9 @@ sudo ./rfs_compact /dev/nvme0n1 --apply                     # 真正修复（rw 
 sudo ./rfs_compact /dev/nvme0n1 --apply --audit             # 修复后跑全盘 audit
 sudo ./rfs_compact /dev/nvme0n1 --max-move-blocks 65536     # 单 run 搬数上限（块；0=不限）
 sudo ./rfs_compact /dev/nvme0n1 --apply --no-direct        # 只搬数、不坍缩 direct
+sudo ./rfs_compact /dev/nvme0n1 --max-file-bytes 0          # 门B 关（0=不限，回退全搬旧行为）
+sudo ./rfs_compact /dev/nvme0n1 --max-avg-run-bytes 0       # 门C 关
+sudo ./rfs_compact /dev/nvme0n1 --no-sparse-skip            # 门0 关（稀疏文件也搬）
 ```
 
 - **默认 dry-run**：`O_RDONLY` + `is_readonly=true` 只读挂载，扫描并报告
@@ -47,6 +50,22 @@ size<=160 (inline) 或已 direct  → no-op
   否则 extent_build_tree 批量建全新树
   → inode 一次写（唯一提交点）→ free 被搬 run 旧数据 + 释放旧树节点
 ```
+
+## 三道门（选择策略，2026-11-10 定案；只拦「真搬数」）
+
+动机：老策略无脑全搬 = 每轮重写全部断裂字节（实测 1.8T 盘 96 GB+/轮），时间与
+TBW 双烧。新策略按「搬一次值不值」分档，**零搬数路径（融合 / 坍缩 direct）永不
+受门**——它们不产生数据写。契约见 `include/ravenfs/ravenfs_juvenile.hpp`
+`file_compact_opts_t`。
+
+| 门 | 默认 | 判据 | 语义 |
+|---|---|---|---|
+| **门0** `--no-sparse-skip` 关 | 开（skip） | `size > Σ记录字节 + 1块取整余量` | 稀疏整文件零扰动——direct 无块级空洞（§9），压了也降不了 direct，纯烧写放大 |
+| **门B** `--max-file-bytes` | 1 MiB | 真实尺寸 ≤ 上限 | 小文件无条件搬（文件数大头、字节零头：1.8T 实测 7,862 个断裂小文件合计仅 0.53 GB） |
+| **门C** `--max-avg-run-bytes` | 1 MiB | 超门B者：`Σ记录字节/记录数 < 上限` | 平均物理连续段长 = 顺序读 seek 密度；段长已 ≥1 MiB 的大文件读近似顺序，重写不值（实测 124 个 / 94 GB 被此门拦下） |
+
+两上限 `0` = 关门回退「全搬」旧行为；门0 是独立开关。报表计数：`gated=`（门B/C
+拦截 run 数）、`门0 稀疏整文件跳过=`。
 
 **最后一步（单 run → direct）**：稠密、单条整域的文件落 direct——压缩原语内已内联；
 工具出口再做一次**显式收口**（`extent_tree_collapse_to_direct`，幂等），保证
