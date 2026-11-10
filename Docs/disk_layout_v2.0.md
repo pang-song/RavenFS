@@ -726,9 +726,10 @@ CLI：`mkfs.ravenfs --v2.0 [-f]`；`--inode-ratio/--inode-count` 在 v2.0 下被
 | `tests/header_selfcheck_v20.cpp`（尺寸/offset/契约常量/坐标恒等/位域断言） | ✅ |
 | god `RavenFS_juvenile`（挂载/读写/分配/落盘/tree 重挂载/audit v2.0） | ✅ 落地并全测全绿 |
 | ko（`super.c` / `inode_cache.c` / `allocator_adapter.c`） | ⬜ 待办 |
-| `tools/rfs_trim` / `bitmap_hotspot` / `check_super.py` | ⬜ 待办 |
+| `tools/rfs_trim`（离线裁剪：BLKDISCARD / PUNCH_HOLE，v2.0 几何 + CRC 闸） | ✅ 落地并镜像实测 |
 | `tools/rfs_compact`（综合压实器：拧水 → DIR fr+名字面 / 文件三档门） | ✅ 落地并镜像实测 |
 | `tools/rfs_fsck`（泄露回收：只读判定 → 结构面守门 → 回收 + 复验） | ✅ 落地并镜像实测 |
+| `bitmap_hotspot` / `check_super.py` | ⬜ 待办 |
 | `bitmap_slices.{hpp,cpp}` / `_v2` | 已从构建移出（待删文件本体） |
 
 ---
