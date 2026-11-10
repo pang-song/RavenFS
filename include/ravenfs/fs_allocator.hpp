@@ -173,7 +173,9 @@ class RavenFS_juvenile; /* 前向：上帝类友元——同步时直读私有�
  * ★ 不变量：
  *   · append-only：运行期只 grow 追加/扩尾，从不改已有 extent 的映射（故
  *     locate 返位后到开 mdata_piece 之间无改址风险）；direct→tree、离线压实
- *     走整树换根（写锁）。
+ *     走整树换根（写锁）。**离线拧水 wring_tail 例外且仍无改址**：只裁/删
+ *     **尾部** extent（尾片全空闲，无已用 inum 映射），任何在用 inum 的
+ *     物理位置不变。
  *   · 逻辑空间稠密无洞 `[0, pieces*32)`；fr ⊆ 其中、互不重叠、不含 idx 0。
  *   · extent：lblk 偶、phys_base 偶、length 偶>0，且 `Σlength == pieces*2`。
  *
@@ -207,6 +209,14 @@ public:
     uint64_t extent_count() const;
     result_code_t dump_fr(std::list<inode_dataplane_coordinate_free_range_t> *out) const;   /* inode 坐标区间 */
     result_code_t dump_extents(std::list<fs_inode_extent_t> *out) const; /* 翻译面全量 */
+    /* 拧水（离线尾收缩，2026-11-10 设计方定案）：释放逻辑**尾部**的整段空闲片。
+     * 只动尾巴——fr 尾区间（base+len == pieces*32）触及逻辑末端才收；
+     * new_pieces = ⌈base/32⌉（含最后已用 inum 的整片保留）。**内部空闲一律
+     * 保留**：不搬 inode（过度压实会让重新上线后第一次 inode 分配就触发增片，
+     * 而 fr best-fit 先吃内部空闲、增片只在全耗尽时发生）。幂等：无可拧 →
+     * *out=0、RC_OK。空间写锁内自取（内部 ext 写锁序 fr → ext 同 grow_locked）。
+     * 持久化归卸载 all_sycn（extent/fr 快照、SB pieces、位图全从内存态重建）。 */
+    result_code_t wring_tail(uint64_t *out_released_pieces, bool dry_run);
 private:
     fs_allocator_t *owner_ = nullptr;
     uint32_t grow_batch_ = 1;

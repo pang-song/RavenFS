@@ -9,6 +9,8 @@
  *   4. 用尽 → grow（硬分配 8K 对齐；物理尾邻接合并 extent）
  *   5. 随机压测（alloc/free 影子对账 + fr 不变量 + locate 抽样）
  *   6. 小并发（4 线程共享数据面：无重复交付 / 收束归位）
+ *   7. wring 尾收缩（dry / 真拧 / 内部空闲保留 / 跨界截尾 / 多 extent /
+ *      幂等 / grow 回补）—— 2026-11-10 拧水
  * ═══════════════════════════════════════════════════════════════════ */
 #include "../include/ravenfs/fs_allocator.hpp"
 
@@ -350,6 +352,169 @@ static void test_concurrent() {
     CHECK(shadow_live == 1, "shadow live == root only");
 }
 
+/* ═══ 7. wring 尾收缩（拧水）═══ */
+static void test_wring() {
+    puts("[7] wring 尾收缩（dry / 真拧 / 内部保留 / 跨界 / 多 extent / 幂等 / grow 回补）");
+
+    /* 7a 基线：pieces=4 单 extent [0,8)，fr=[1,128) 触末端 → 拧到 1 片 */
+    {
+        Raw blk(MSB);
+        blk.free_bits(100, 16);                     /* 留 16 块空闲：拧出 6 + grow 取 2 */
+        std::vector<fs_inode_extent_t> ext = {{0, 0, 8}};
+        std::vector<inode_dataplane_coordinate_free_range_t> fr = {{1, 127}};
+        slices_cfg_t cfg{};
+        cfg.block_bits_raw = blk.mem; cfg.block_bits_count = MSB;
+        cfg.inode.pieces = 4;
+        cfg.inode.extents = ext.data(); cfg.inode.extent_count = 1;
+        cfg.inode.fr = fr.data(); cfg.inode.fr_count = 1;
+        cfg.inode.grow_batch_pieces = 1;
+        cfg.logical_processor_count = 1;
+        uint64_t rc = 0;
+        fs_allocator_t a(cfg, &rc);
+        CHECK(rc == RC_OK, "7a ctor");
+        const uint64_t b0 = a.block_free_total();
+
+        uint64_t rel = 99;
+        CHECK(a.inode_plane().wring_tail(&rel, true) == RC_OK && rel == 3, "7a dry released=3");
+        CHECK(a.inode_plane().pieces() == 4 && a.inode_free_total() == 127, "7a dry untouched");
+        CHECK(a.block_free_total() == b0, "7a dry blocks untouched");
+
+        CHECK(a.inode_plane().wring_tail(&rel, false) == RC_OK && rel == 3, "7a wring released=3");
+        CHECK(a.inode_plane().pieces() == 1, "7a pieces 4->1");
+        CHECK(a.inode_free_total() == 31, "7a free 31");
+        CHECK(a.block_free_total() == b0 + 6, "7a +6 blocks back");
+        CHECK(a.inode_plane().extent_count() == 1, "7a extent trimmed to 1");
+        {
+            inode_location_t loc{};
+            CHECK(a.inode_locate(31, &loc) == RC_OK && loc.blkbase == 0, "7a locate 31 kept");
+            CHECK(a.inode_locate(32, &loc) != RC_OK, "7a inum 32 OOB after shrink");
+        }
+        rel = 99;
+        CHECK(a.inode_plane().wring_tail(&rel, false) == RC_OK && rel == 0, "7a idempotent -> 0");
+
+        /* grow 回补：耗尽 fr → grow 取 2 块 → 分配恢复 */
+        for (int i = 0; i < 31; i++) { uint64_t m = 0; CHECK(a.inode_alloc(m) == RC_OK, "7a drain"); }
+        uint64_t n = 0;
+        CHECK(a.inode_alloc(n) == RC_OK && n == 32, "7a grow after wring");
+        CHECK(a.inode_plane().pieces() == 2, "7a pieces regrown");
+    }
+
+    /* 7b 收不动两态：内部空闲（不触末端） / 尾巴落在末片内 */
+    {
+        Raw blk(MSB);
+        std::vector<fs_inode_extent_t> ext1 = {{0, 0, 4}};
+        std::vector<inode_dataplane_coordinate_free_range_t> fr1 = {{5, 10}};
+        slices_cfg_t cfg{};
+        cfg.block_bits_raw = blk.mem; cfg.block_bits_count = MSB;
+        cfg.inode.pieces = 2;
+        cfg.inode.extents = ext1.data(); cfg.inode.extent_count = 1;
+        cfg.inode.fr = fr1.data(); cfg.inode.fr_count = 1;
+        cfg.logical_processor_count = 1;
+        uint64_t rc = 0;
+        fs_allocator_t a(cfg, &rc);
+        CHECK(rc == RC_OK, "7b ctor");
+        uint64_t rel = 99;
+        CHECK(a.inode_plane().wring_tail(&rel, false) == RC_OK && rel == 0, "7b internal-only -> 0");
+        CHECK(a.inode_free_total() == 10, "7b fr untouched");
+    }
+    {
+        Raw blk(MSB);
+        std::vector<fs_inode_extent_t> ext2 = {{0, 0, 4}};
+        std::vector<inode_dataplane_coordinate_free_range_t> fr2 = {{1, 31}, {40, 24}}; /* 尾 [40,64) 触末端但在末片 [32,64) 内 */
+        slices_cfg_t cfg{};
+        cfg.block_bits_raw = blk.mem; cfg.block_bits_count = MSB;
+        cfg.inode.pieces = 2;
+        cfg.inode.extents = ext2.data(); cfg.inode.extent_count = 1;
+        cfg.inode.fr = fr2.data(); cfg.inode.fr_count = 2;
+        cfg.logical_processor_count = 1;
+        uint64_t rc = 0;
+        fs_allocator_t a(cfg, &rc);
+        CHECK(rc == RC_OK, "7b2 ctor");
+        uint64_t rel = 99;
+        CHECK(a.inode_plane().wring_tail(&rel, false) == RC_OK && rel == 0, "7b2 tail-in-last-piece -> 0");
+        CHECK(a.inode_free_total() == 55, "7b2 fr untouched");
+    }
+
+    /* 7c 内部空闲保留（alloc/free 构造中间洞 → 拧不动也不丢） */
+    {
+        Raw blk(MSB);
+        std::vector<fs_inode_extent_t> ext = {{0, 0, 2}};
+        std::vector<inode_dataplane_coordinate_free_range_t> fr = {{1, 31}};
+        slices_cfg_t cfg{};
+        cfg.block_bits_raw = blk.mem; cfg.block_bits_count = MSB;
+        cfg.inode.pieces = 1;
+        cfg.inode.extents = ext.data(); cfg.inode.extent_count = 1;
+        cfg.inode.fr = fr.data(); cfg.inode.fr_count = 1;
+        cfg.logical_processor_count = 1;
+        uint64_t rc = 0;
+        fs_allocator_t a(cfg, &rc);
+        CHECK(rc == RC_OK, "7c ctor");
+        uint64_t m = 0;
+        CHECK(a.inode_alloc(m) == RC_OK && m == 1, "7c alloc 1");
+        CHECK(a.inode_alloc(m) == RC_OK && m == 2, "7c alloc 2");
+        CHECK(a.inode_alloc(m) == RC_OK && m == 3, "7c alloc 3");
+        a.inode_free(2);                              /* 中间洞：fr = {2} + [4,32) */
+        uint64_t rel = 99;
+        CHECK(a.inode_plane().wring_tail(&rel, false) == RC_OK && rel == 0, "7c no-op");
+        CHECK(a.inode_test(2) == false, "7c internal hole kept");
+        CHECK(a.inode_test(1) == true && a.inode_test(3) == true, "7c allocated kept");
+        CHECK(a.inode_free_total() == 29, "7c free count unchanged");
+    }
+
+    /* 7d 多 extent（tree 形态）：尾内两条整收、保留区一条不动 */
+    {
+        Raw blk(MSB);
+        blk.free_bits(50, 16);
+        std::vector<fs_inode_extent_t> ext = {{0, 0, 2}, {2, 10, 2}, {4, 20, 4}};
+        std::vector<inode_dataplane_coordinate_free_range_t> fr = {{1, 127}};
+        slices_cfg_t cfg{};
+        cfg.block_bits_raw = blk.mem; cfg.block_bits_count = MSB;
+        cfg.inode.pieces = 4;
+        cfg.inode.extents = ext.data(); cfg.inode.extent_count = 3;
+        cfg.inode.fr = fr.data(); cfg.inode.fr_count = 1;
+        cfg.logical_processor_count = 1;
+        uint64_t rc = 0;
+        fs_allocator_t a(cfg, &rc);
+        CHECK(rc == RC_OK, "7d ctor");
+        const uint64_t b0 = a.block_free_total();
+        uint64_t rel = 0;
+        CHECK(a.inode_plane().wring_tail(&rel, false) == RC_OK && rel == 3, "7d released=3");
+        CHECK(a.inode_plane().extent_count() == 1, "7d tail extents dropped");
+        CHECK(a.block_free_total() == b0 + 6, "7d tail phys (2+4) freed");
+        CHECK(a.inode_free_total() == 31, "7d free 31");
+        inode_location_t loc{};
+        CHECK(a.inode_locate(31, &loc) == RC_OK && loc.blkbase == 0, "7d locate 31 kept extent");
+        CHECK(a.inode_locate(32, &loc) != RC_OK, "7d inum 32 OOB after shrink");
+    }
+
+    /* 7e 跨界：extent 尾巴被切断（lblk 偶对齐 → 干净截半） */
+    {
+        Raw blk(MSB);
+        blk.free_bits(50, 16);
+        std::vector<fs_inode_extent_t> ext = {{0, 0, 8}};
+        std::vector<inode_dataplane_coordinate_free_range_t> fr = {{33, 95}};  /* 尾 [33,128) */
+        slices_cfg_t cfg{};
+        cfg.block_bits_raw = blk.mem; cfg.block_bits_count = MSB;
+        cfg.inode.pieces = 4;
+        cfg.inode.extents = ext.data(); cfg.inode.extent_count = 1;
+        cfg.inode.fr = fr.data(); cfg.inode.fr_count = 1;
+        cfg.logical_processor_count = 1;
+        uint64_t rc = 0;
+        fs_allocator_t a(cfg, &rc);
+        CHECK(rc == RC_OK, "7e ctor");
+        const uint64_t b0 = a.block_free_total();
+        uint64_t rel = 0;
+        CHECK(a.inode_plane().wring_tail(&rel, false) == RC_OK && rel == 2, "7e released=2");
+        CHECK(a.inode_plane().pieces() == 2, "7e pieces 4->2 (ceil(33/32))");
+        CHECK(a.inode_plane().extent_count() == 1, "7e straddle trimmed not dropped");
+        CHECK(a.block_free_total() == b0 + 4, "7e phys tail [4,8) freed");
+        CHECK(a.inode_free_total() == 31, "7e fr [33,64)");
+        inode_location_t loc{};
+        CHECK(a.inode_locate(33, &loc) == RC_OK && loc.blkbase == 2, "7e locate 33 @ piece1 phys 2");
+        CHECK(a.inode_locate(64, &loc) != RC_OK, "7e inum 64 OOB");
+    }
+}
+
 int main() {
     test_init_validation();
     test_locate();
@@ -357,6 +522,7 @@ int main() {
     test_grow();
     test_fuzz();
     test_concurrent();
+    test_wring();
     printf("\n==== test_fs_allocator_inode_plane: PASS %d, FAIL %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -179,6 +179,15 @@ add_executable(ravenfs_juv_inode_plane
 )
 target_link_libraries(ravenfs_juv_inode_plane PRIVATE ravenfs_juvenile Threads::Threads)
 
+# v2.0 inode 数据面拧水（尾收缩）镜像集成（2026-11-10）：mkfs 镜像上
+# dry/apply 对账 + 内部空闲保留 + 幂等 + 析构落盘重挂持久化 + 尾块复用后
+# 文件内容一致 + grow 回补 + god audit bad=0。
+add_executable(ravenfs_juv_idp_wring
+    test_idp_wring.cpp
+    ${CPU_ID_STUB}
+)
+target_link_libraries(ravenfs_juv_idp_wring PRIVATE ravenfs_juvenile)
+
 # 2026-10-04 新树版分片分配器原型可靠性压测（只增测试，不改生产代码）：
 #   slice 级：mgr_slice_t 单线程随机+对抗（影子账本全量对账，ops ≥ 2e5）
 add_executable(ravenfs_stress_fs_allocator_slice

@@ -903,6 +903,19 @@ result_code_t RavenFS_juvenile::all_sycn(fs_allocator_t *a) {
     return RC_OK;
 }
 
+/* inode_plane_wring_tail — 拧水（离线尾收缩）。契约见 hpp 声明处。 */
+result_code_t RavenFS_juvenile::inode_plane_wring_tail(uint64_t *out_released_pieces,
+                                                       bool dry_run)
+{
+    if (out_released_pieces) *out_released_pieces = 0;
+    if (fd < 0 || !allocator) return RC_ERR_STATE;
+    if (!dry_run && param.is_readonly) return RC_ERR_STATE;
+    /* 尾片可能驻留脏 inode 片缓存：先整刷（写回 + 非脏丢弃，同 all_sycn 的
+     * mdata 同步点），防释放的块被复用后、卸载时脏写回覆盖新主。 */
+    if (!dry_run && mdata_piece_mgr) mdata_piece_mgr->flush_all();
+    return allocator->inode_plane().wring_tail(out_released_pieces, dry_run);
+}
+
 /* ═══════════════════════════════════════════════════════════════
  * 分配接口组：薄转发 → fs_allocator_t（block 分片 + 全局 inode 数据面）
  * 契约见 include/ravenfs/fs_allocator.hpp；block_soft/occupy 做形状适配。

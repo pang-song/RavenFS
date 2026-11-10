@@ -33,6 +33,8 @@
 
 #include "../include/ravenfs/fs_allocator.hpp"
 
+#include <vector>     /* wring_tail 释放清单（变更前一次 reserve = 唯一分配点） */
+
 #include <iterator>   /* std::prev */
 #include <new>        /* std::bad_alloc */
 
@@ -736,6 +738,77 @@ result_code_t inode_data_plane_t::grow_locked() {
     pieces_ += k;
     insert_both(fr_pos_, fr_size_, old_pieces * 32ULL, (uint64_t)k * 32ULL);
     fr_free_ += (uint64_t)k * 32ULL;
+    return RC_OK;
+}
+
+/* wring_tail — 拧水（离线尾收缩，2026-11-10 设计方定案）：与 grow_locked 镜像。
+ * 只释放逻辑尾部的整段空闲片；**内部空闲一律保留**（不搬 inode——过度压实会让
+ * 重新上线后第一次 inode 分配就触发增片；fr best-fit 先吃小碎片，内部空闲才是
+ * 近期创建的缓冲）。判据：fr 主树 base 最大者且 base+len == pieces_*32（触及
+ * 逻辑末端）；new = ⌈base/32⌉（含最后已用 inum 的整片保留），收不动 → no-op。
+ * 锁序 fr → ext（同 grow_locked）；块释放收集后在 ext 锁外做（fr → block 同
+ * grow）。全程零分配：裁剪用 set 节点提取回插（键不变、节点复用、不抛）——
+ * 释放列表在变更前一次 reserve（此处是唯一可能分配点，失败 = 未动任何状态）。
+ * 落盘归卸载 all_sycn（extent/fr 快照、SB pieces、位图均从内存态重建）。 */
+result_code_t inode_data_plane_t::wring_tail(uint64_t *out_released_pieces, bool dry_run)
+{
+    if (out_released_pieces) *out_released_pieces = 0;
+    std::unique_lock<std::shared_mutex> lk(fr_lock_);          /* 空间写 */
+    if (fr_pos_.empty()) return RC_OK;
+    auto tit = std::prev(fr_pos_.end());                      /* base 最大 = 尾候选 */
+    const uint64_t old_end = pieces_ * 32ULL;
+    if (tit->base + tit->len != old_end) return RC_OK;         /* 尾被已用 inum 占住 */
+    const uint64_t tail_base  = tit->base;
+    const uint64_t new_pieces = (tail_base + 31) / 32;         /* ceil：末片（含已用）保留 */
+    const uint64_t released   = pieces_ - new_pieces;
+    if (released == 0) return RC_OK;                           /* 尾巴落在末片内 → 收不动 */
+    if (dry_run) { if (out_released_pieces) *out_released_pieces = released; return RC_OK; }
+
+    /* 唯一可能分配点：先 reserve（失败 = 尚未变更任何状态） */
+    std::vector<std::pair<uint64_t, uint64_t>> drop;           /* 待释放 (phys, len) */
+    try { drop.reserve(extents_.size()); }
+    catch (const std::bad_alloc &) { return RC_ERR_STATE; }
+
+    const uint64_t new_lblk_end = new_pieces * 2ULL;
+    {
+        std::unique_lock<std::shared_mutex> elk(extent_lock_); /* 锁序：fr → ext */
+        auto it = extents_.begin();
+        while (it != extents_.end()) {
+            if (it->lblk + it->length <= new_lblk_end) { ++it; continue; }   /* 全保留 */
+            if (it->lblk >= new_lblk_end) {                                  /* 整段在尾内 */
+                drop.emplace_back(it->phys_base, it->length);
+                it = extents_.erase(it);
+                continue;
+            }
+            /* 跨界（至多一次；处理后后续 lblk 必 ≥ 本条终点 > new_lblk_end）：
+             * 节点提取回插 = 零分配改长（融合纪律的不抛版本） */
+            auto nh = extents_.extract(it);
+            const uint64_t keep = new_lblk_end - nh.value().lblk;
+            drop.emplace_back(nh.value().phys_base + keep, nh.value().length - keep);
+            nh.value().length = keep;
+            it = extents_.insert(std::move(nh)).position;   /* set 版返回 {position,...} */
+            ++it;
+        }
+    }
+
+    /* 裁 fr 尾区间 [base, old_end) → [base, new_end)；内部空闲原样保留。
+     * 主从纪律（每个指令边界 从 ⊆ 主）：先摘从 → 提主 → 改长 → 回插主 → 挂回从；
+     * 全程节点复用零分配（侵入从树挂取本就不分配）。 */
+    const uint64_t new_end = new_pieces * 32ULL;
+    {
+        fs_interval_t &telem = const_cast<fs_interval_t &>(*tit);
+        fr_size_.erase(fr_size_.iterator_to(telem));           /* 从树先摘（钩子归零） */
+        auto nh = fr_pos_.extract(tit);                        /* 主树提取（tit 失效） */
+        const uint64_t old_len = nh.value().len;
+        nh.value().len = new_end - tail_base;
+        fr_pos_.insert(std::move(nh));                         /* 回插同位（键 base 不变） */
+        fr_size_.insert_unique(telem);                         /* 挂回从树 */
+        fr_free_ -= (old_len - (new_end - tail_base));          /* 收回的 inum 不再存在 */
+    }
+    pieces_ = new_pieces;
+
+    for (const auto &d : drop) owner_->block_free(d.first, d.second);  /* fr 仍持 → fr → block */
+    if (out_released_pieces) *out_released_pieces = released;
     return RC_OK;
 }
 

@@ -408,6 +408,21 @@ private:
      * 因为 ① 的取块会改 block 分配器，② 在其后重建位图才能捕获，保证「维护事实可落盘」。
      * SB 最后写（指针全部落定）。需友元访问 fs_allocator_t 私有树。 */
     result_code_t all_sycn(fs_allocator_t *allocator);
+
+    /* ════════════════════════════════════════════════════════════
+     * inode_plane_wring_tail — 拧水：inode 数据面**尾部收缩**（离线运维件）
+     *
+     * 只释放逻辑尾部的整段空闲片（fr 尾区间触及末端才收，⌈base/32⌉ 收口）；
+     * **内部空闲一律保留、不搬 inode**——过度压实会让重新上线后第一次 inode
+     * 分配就触发增片，而 fr best-fit 先吃内部空闲，增片只在全耗尽时发生。
+     * 纯内存操作：extent/fr 快照、SB pieces、位图全由**卸载 all_sycn** 从内存
+     * 态重建落盘（dtor 前崩溃 = 盘面旧态完好；all_sycn ②③ 间窗口与其既有类
+     * 同，fsck/audit 兜底）。
+     * 释放前整刷 mdata_piece（尾片可能驻留脏缓存——先写回再释放，防块复用后
+     * 卸载脏写回覆盖新主）。dry_run 只报不改（readonly 挂载亦可）；非 dry_run
+     * 在 readonly 挂载下拒绝（改动永不会落盘，拒静默丢）。
+     * 出参 = 释放片数（8K/片；×2 = FS_block 数）。幂等：无可拧 → 0、RC_OK。 */
+    result_code_t inode_plane_wring_tail(uint64_t *out_released_pieces, bool dry_run = false);
     /* 防呆（ctor 最先调，任何写盘前）：当前 fd 指向的设备是否已被 Linux 内核以某 FS 挂载。
      * true = 已挂载 → ctor 拒绝挂载（RC_ERR_BUSY；防双写者 / 撕裂读）。
      * 块设备：命中自身 dev 号 **或整盘任一在挂载的分区**（整盘兜底，防"整盘仍在用分区"）；
