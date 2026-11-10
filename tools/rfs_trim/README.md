@@ -29,9 +29,10 @@ version/crc/位图自述段坏 → 拒跑且不动；真实 `mkfs --v2.0` 镜像
 ## 用法
 
 ```sh
-./rfs_trim <image-or-device>            # DRY-RUN（默认，O_RDONLY 只报告，零写入）
-./rfs_trim <image-or-device> --apply    # 真裁剪（需可写；FS 必须先 umount）
-./rfs_trim --selftest-plan              # 纯函数离线单测（不碰盘）
+./rfs_trim <image-or-device>                    # DRY-RUN（默认，O_RDONLY 只报告，零写入）
+./rfs_trim <image-or-device> --apply            # 真裁剪（需可写；FS 必须先 umount）
+./rfs_trim <image-or-device> --apply --max-batch $((4<<30))   # 单次 discard 批上限（0=不封顶）
+./rfs_trim --selftest-plan                      # 纯函数离线单测（不碰盘）
 ```
 
 退出码：`0` 成功 · `1` 校验拒跑 / 裁剪失败 · `2` 用法 / IO 错误。
@@ -71,10 +72,19 @@ FS 覆盖字节      : total_blocks × 4096（FS 世界总容量）
 
 只裁**完整 discard 单元**：
 
-- 块设备：`/sys/dev/block/<maj>:<min>/queue/{discard_granularity,discard_alignment,
-  max_discard_bytes}`（分区退父目录；拿不到保守 **4096 / 0 / 1MiB**），批大小校正为
-  gran 整数倍；只发两端都对齐的完整单元。
+- 块设备：`/sys/dev/block/<maj>:<min>/queue/` 下读
+  `discard_granularity` / `discard_alignment` / `discard_max_bytes`
+  （新内核；依次回退 `discard_max_hw_bytes`、旧名 `max_discard_bytes`；
+  分区退父目录；全拿不到保守 **4096 / 0 / 1MiB**）。单批实际取
+  `min(设备上限, 8GiB)`（`--max-batch BYTES` 可改，`0` = 不封顶），
+  批大小校正为 gran 整数倍；只发两端都对齐的完整单元。
+  > 2026-11-10 真盘事故：旧版只读 `max_discard_bytes`（sysfs 不存在）→ 回落
+  > 1 MiB，1.5 TiB 空闲发了 ~150 万次 ioctl，看起来像卡死（实测 ~4.5 GiB/s，
+  > 6 分钟）。现读 `discard_max_bytes`（本机 2 TB）并封顶 8 GiB。
 - 镜像文件：恒 gran=4096 / align=0，`punch_hole` 不切批。
+
+进度：`--apply` 每完成 5% 打一行 `… NN%  done / total B` 并 flush，
+不再只在头 8 段出声。
 
 纯计算（位图 → 对齐段列表）抽成 `plan_trim()`：不碰盘、不碰全局状态，
 `--selftest-plan` 里 5 例离线断言（粒度放大收窄 / 游程跨不进单元整段拒裁 /

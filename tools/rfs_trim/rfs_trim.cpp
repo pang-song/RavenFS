@@ -28,8 +28,10 @@
  *   ⑤ --apply 前查 /proc/mounts（块设备按 maj:min，防 by-uuid 别名）→ 挂载中拒跑。
  *
  * 对齐纪律：只裁**完整 discard 单元**。块设备参数取
- *   /sys/dev/block/<maj>:<min>/queue/{discard_granularity,discard_alignment,max_discard_bytes}
- *   （拿不到保守 4096 / 0 / 1MiB），按 gran 整数倍切批；镜像文件恒 4096/0、不切批。
+ *   /sys/dev/block/<maj>:<min>/queue/{discard_granularity,discard_alignment,discard_max_bytes}
+ *   （依次回退 discard_max_hw_bytes / 旧名 max_discard_bytes；拿不到保守 4096 / 0 / 1MiB），
+ *   单批 = min(设备上限, 8GiB)（--max-batch 可改，0=不封顶），按 gran 整数倍切批；
+ *   镜像文件恒 4096/0、不切批。
  *   纯计算抽成 plan_trim()（--selftest-plan 可离线单测，不碰盘）。
  *
  * 纪律：默认 **dry-run**（O_RDONLY + 只报告），--apply 才写；stdout = 报告，
@@ -77,7 +79,8 @@
 
 static constexpr uint64_t FS_BLOCK_BYTES      = 4096;
 static constexpr uint64_t BITS_PER_BLK        = 32768;    /* 4096B × 8 */
-static constexpr uint64_t DEFAULT_MAX_DISCARD = 1ull << 20;
+static constexpr uint64_t DEFAULT_MAX_DISCARD = 1ull << 20;   /* sysfs 不可得时的保守批 */
+static constexpr uint64_t DEFAULT_BATCH_CAP   = 8ull << 30;   /* 默认单批上限 8GiB（保可中断/可见） */
 static constexpr uint32_t EXT4_SB_MAGIC       = 0xEF53;
 static constexpr off_t    EXT4_MAGIC_OFF      = 0x438;
 
@@ -304,7 +307,7 @@ static std::string find_queue_dir(int fd) {
     return "";
 }
 
-static DiscardCfg probe_discard(int fd, bool is_blk) {
+static DiscardCfg probe_discard(int fd, bool is_blk, uint64_t batch_cap) {
     DiscardCfg c{};
     c.is_blk    = is_blk;
     c.gran      = FS_BLOCK_BYTES;          /* 保守缺省 4096 */
@@ -315,8 +318,15 @@ static DiscardCfg probe_discard(int fd, bool is_blk) {
     uint64_t v = 0;
     if (sysfs_read_u64(c.queue_dir, "discard_granularity", &v) && v > 0) c.gran = v;
     if (sysfs_read_u64(c.queue_dir, "discard_alignment",   &v))          c.align = v;
-    if (sysfs_read_u64(c.queue_dir, "max_discard_bytes",   &v) && v > 0) c.max_batch = v;
+    /* 单批上限：内核真名是 discard_max_bytes（新）/ discard_max_hw_bytes /
+     * 旧内核 max_discard_bytes——依次尝试。2026-11-10 真盘事故：只读旧名
+     * max_discard_bytes → 读到 0 → 回落 1MiB，1.5TB 空闲发了 150 万次 ioctl。 */
+    if ((sysfs_read_u64(c.queue_dir, "discard_max_bytes",    &v) ||
+         sysfs_read_u64(c.queue_dir, "discard_max_hw_bytes", &v) ||
+         sysfs_read_u64(c.queue_dir, "max_discard_bytes",    &v)) && v > 0)
+        c.max_batch = v;
     if (c.gran == 0) c.gran = FS_BLOCK_BYTES;
+    if (batch_cap && c.max_batch > batch_cap) c.max_batch = batch_cap;   /* 0 = 不封顶 */
     /* 批必须是完整单元的整数倍，否则切批切出半个 discard 单元 */
     if (c.max_batch % c.gran) c.max_batch -= c.max_batch % c.gran;
     if (c.max_batch < c.gran) c.max_batch = c.gran;
@@ -351,6 +361,10 @@ static uint64_t apply_plan(int wfd, const TrimPlan &plan, const DiscardCfg &cfg,
     const uint64_t printed_cap = 8;   /* 每段只打一行，失败必打，防刷屏 */
     uint64_t fails = 0, printed = 0;
     uint64_t n = (uint64_t)plan.segs.size();
+    /* 进度：按「已裁字节 / 可裁总量」每 5% 打一行并 flush——
+     * 2026-11-10 真盘事故教训：只打前 8 段，1.5TB 跑 6 分钟看起来像卡死。 */
+    const uint64_t total = plan.trimmable_bytes ? plan.trimmable_bytes : 1;
+    uint64_t done_all = 0, next_pct = 5;
 
     for (uint64_t si = 0; si < n; si++) {
         TrimRange r = plan.segs[si];
@@ -377,8 +391,18 @@ static uint64_t apply_plan(int wfd, const TrimPlan &plan, const DiscardCfg &cfg,
                 rc = fallocate(wfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                                (off_t)pos, (off_t)chunk);
             }
-            if (rc == 0) { done += chunk; pos += chunk; }
-            else {
+            if (rc == 0) {
+                done += chunk; pos += chunk;
+                done_all += chunk;
+                while (next_pct <= 100 && done_all * 100 / total >= next_pct) {
+                    printf("  … %3llu%%  %llu / %llu B（%s）\n",
+                           (unsigned long long)next_pct,
+                           (unsigned long long)done_all, (unsigned long long)plan.trimmable_bytes,
+                           cfg.is_blk ? "discard" : "punch");
+                    fflush(stdout);
+                    next_pct += 5;
+                }
+            } else {
                 fails++;
                 fprintf(stderr, "error: 段 %llu [%llu, +%llu) 批 [%llu, +%llu) %s 失败: %s\n",
                         (unsigned long long)(si + 1),
@@ -408,9 +432,10 @@ static uint64_t apply_plan(int wfd, const TrimPlan &plan, const DiscardCfg &cfg,
 /* ═══════════════════════════════════ 用法 ═══════════════════════════════════ */
 static void usage(FILE *out, const char *argv0) {
     fprintf(out,
-        "usage: %s <image-or-device> [--apply]\n"
+        "usage: %s <image-or-device> [--apply] [--max-batch BYTES]\n"
         "  RavenFS v2.0 离线裁剪：按 block 位图把空闲 FS_block 还给底层\n"
         "  默认 dry-run（只读只报告）；--apply 才执行（FS 必须已卸载）\n"
+        "  --max-batch BYTES  单次 discard 批上限（默认 min(设备上限, 8GiB)；0=不封顶）\n"
         "  前置：audit / rfs_fsck 已 PASS（本工具不复验树/位图一致性）\n"
         "  其它：--selftest-plan（纯函数单测，不碰盘）  -h/--help\n"
         "  退出码：0 成功 · 1 校验拒跑/裁剪失败 · 2 用法/IO 错误\n",
@@ -421,8 +446,17 @@ static void usage(FILE *out, const char *argv0) {
 int main(int argc, char **argv) {
     const char *path = nullptr;
     bool apply = false;
+    uint64_t batch_cap = DEFAULT_BATCH_CAP;
     for (int i = 1; i < argc; i++) {
         if      (strcmp(argv[i], "--apply") == 0) apply = true;
+        else if (strcmp(argv[i], "--max-batch") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --max-batch 需要字节数\n"); return 2; }
+            char *end = nullptr;
+            batch_cap = strtoull(argv[++i], &end, 0);
+            if (!end || *end || (argv[i][0] == '-' && argv[i][1])) {
+                fprintf(stderr, "error: --max-batch 非法值 %s\n", argv[i]); return 2;
+            }
+        }
         else if (strcmp(argv[i], "--selftest-plan") == 0) return selftest_plan();
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(stdout, argv[0]); return 0;
@@ -588,7 +622,7 @@ int main(int argc, char **argv) {
     }
 
     /* ── 7. discard 参数 + 纯函数规划 ── */
-    DiscardCfg cfg = probe_discard(rfd, is_blk);
+    DiscardCfg cfg = probe_discard(rfd, is_blk, batch_cap);
     if (cfg.is_blk)
         printf("discard: gran=%llu align=%llu max_batch=%llu（%s）\n",
                (unsigned long long)cfg.gran, (unsigned long long)cfg.align,
@@ -612,6 +646,15 @@ int main(int argc, char **argv) {
     printf("损耗比           : %.2f%%（逻辑空闲中被 discard 对齐吃掉、裁不动的部分）\n", loss);
     printf("段数             : 原始 %llu → 对齐后 %llu\n",
            (unsigned long long)plan.raw_segments, (unsigned long long)plan.segments);
+    if (cfg.is_blk) {
+        const uint64_t batches = cfg.max_batch ? (plan.trimmable_bytes + cfg.max_batch - 1) / cfg.max_batch : 0;
+        printf("discard 批计划   : 每批 %llu B → 预计 %llu 次 ioctl%s\n",
+               (unsigned long long)cfg.max_batch, (unsigned long long)batches,
+               batch_cap ? "（已按默认 8GiB / --max-batch 封顶）" : "（设备上限，未封顶）");
+    } else {
+        printf("punch 计划       : 每段 1 次 fallocate → %llu 次\n",
+               (unsigned long long)plan.segments);
+    }
 
     if (!apply) {
         printf("\n[dry-run] 只报告未动手；加 --apply 才执行裁剪。\n");
