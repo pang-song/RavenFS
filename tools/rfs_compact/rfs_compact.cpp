@@ -1,21 +1,30 @@
 /* ═══════════════════════════════════════════════════════════════════
- * rfs_compact.cpp — RavenFS v2.0 离线「extent 文件碎片压缩」运维工具
+ * rfs_compact.cpp — RavenFS v2.0 离线综合压实器（上帝类二次开发）
  *
- * 目标（对 REG / SOFT_SYM 的 **extent 形态**文件做碎片消化）：
- *   · 把「逻辑连续、物理碎裂」的 run 搬到新连续物理段 → 一条 extent；
- *   · 洞原样保留（稀疏语义不变；绝不 hard_alloc 整域再打洞）；
- *   · 收敛成「单条整域」的稠密文件落 direct（顺带消 8K 树节点税）。
- * 算法在上帝类原语 `RavenFS_juvenile::regular_file_compact`（见 file_compact.cpp）；
- * 本工具只负责 DFS 枚举 + 调用 + 报表 + 审计。
+ * 三段流水（2026-11-10 设计方定案，鸠占鹊巢取代旧「只看 extent 文件」版）：
+ *   ① 拧水：inode 数据面尾部收缩（inode_plane_wring_tail）——只释放逻辑尾部
+ *      整段空闲片，不搬 inode，内部空闲保留；
+ *   ② DFS 逐 inode：
+ *      · DIR  → name_data_fr_compact（fr 相邻合并 ≤9 条降 inline）
+ *             + name_data_rebuild（名字数据面 tree 碎片 → 单连续 direct）；
+ *      · REG/SOFT_SYM → regular_file_compact（三档门：稀疏跳过 / ≤1MiB 无条件
+ *        搬 / >1MiB 按平均物理段长严重度放行；单 extent 零搬数坍缩 direct）。
+ *   ③ 可选：修复后全盘 audit（--audit）。
  *
- * 分配模式：挂载时置 slices_mode = DEFRAG（block 单分片 + alloc_hard_longest_first）
- *   → 新数据优先填最长空闲段头部，利于空闲空间整合。
+ * ⚠ DIR 两项原语没有 dry-run：DRY-RUN 只做「拧水只读估算 + 文件压缩 dry-run
+ *   planning」，不调用 DIR 压实（--apply 才执行，报表注明）。
  *
  * 用法：
  *   rfs_compact <device|image>                 # dry-run（只读挂载，扫描+报告）
  *   rfs_compact <device|image> --apply         # 真修复（rw 挂载 + 写）
  *   rfs_compact <device|image> --apply --audit # 修复后跑一次全盘可达性审计
- *   rfs_compact <device|image> --max-move-blocks N   # 单 run 搬数上限（块）
+ *   rfs_compact <device|image> --apply --no-wring     # 跳过①拧水
+ *   rfs_compact <device|image> --apply --no-dirs      # 跳过②中的 DIR 压实
+ *   rfs_compact <device|image> --max-move-blocks N    # 单 run 搬数上限（块）
+ *   rfs_compact <device|image> --max-file-bytes N     # 门B 尺寸封顶（默认 1 MiB）
+ *   rfs_compact <device|image> --max-avg-run-bytes N  # 门C 严重度（默认 1 MiB）
+ *   rfs_compact <device|image> --no-sparse-skip       # 门0 关（稀疏也搬）
+ *   rfs_compact <device|image> --no-direct            # 只搬数、不坍缩 direct
  *
  * ⚠️ 安全：--apply 就地改写盘面。务必先 umount（内核不可见）；ctor 内有
  *    device_is_kernel_mounted 防呆（已挂载 → RC_ERR_BUSY 拒挂）。
@@ -42,7 +51,14 @@
 static const uint64_t PTR_INVALID_52 = (1ULL << 52) - 1;
 
 struct stats_t {
+    /* ① 拧水 */
+    uint64_t wring_pieces = 0;
+    bool     wring_ok = false;
+    /* ② DFS：DIR 压实 */
     uint64_t dirs = 0;
+    uint64_t dir_rebuild_ok = 0, dir_rebuild_fail = 0;
+    uint64_t dir_fr_ok = 0, dir_fr_fail = 0;
+    /* ② DFS：文件压实 */
     uint64_t reg_files = 0, symlinks = 0;
     uint64_t extent_files = 0;
     uint64_t records_before = 0, records_after = 0;
@@ -129,8 +145,9 @@ static void process_file(RavenFS_juvenile &fs, uint64_t inum, bool apply,
     }
 }
 
-/* 目录 DFS：dentry 树最左叶下钻 + 叶链 → 逐条目分派（DIR 递归 / REG·SYM 处理）。 */
-static void dfs_dir(RavenFS_juvenile &fs, uint64_t dir_inum, bool apply,
+/* 目录 DFS：先压目录自身（fr → 名字数据面），再 dentry 树下钻 + 叶链枚举：
+ * DIR 递归 / REG·SYM 处理。 */
+static void dfs_dir(RavenFS_juvenile &fs, uint64_t dir_inum, bool apply, bool do_dirs,
                     const file_compact_opts_t &opts, stats_t &st,
                     std::unordered_set<uint64_t> &visited,
                     std::unordered_set<uint64_t> &seen_file, int depth)
@@ -146,6 +163,16 @@ static void dfs_dir(RavenFS_juvenile &fs, uint64_t dir_inum, bool apply,
         root_blk = dino.inode->data_root;
     }
     st.dirs++;
+
+    /* ②a 目录自身：先 fr 相邻合并（≤9 条降 inline）再名字数据面重建
+     * （tree 碎片 → 单连续 direct）。两项原语无 dry-run：仅 --apply 执行。 */
+    if (do_dirs && apply) {
+        result_code_t rf = fs.name_data_fr_compact(dir_inum);
+        result_code_t rr = fs.name_data_rebuild(dir_inum);
+        if (rf == RC_OK) st.dir_fr_ok++; else st.dir_fr_fail++;
+        if (rr == RC_OK) st.dir_rebuild_ok++; else st.dir_rebuild_fail++;
+    }
+
     if (root_blk == PTR_INVALID_52 || root_blk == PTR_INVALID) return;
 
     /* 最左叶：内部节点沿 hints[0].sub_ptr 下钻 */
@@ -181,7 +208,7 @@ static void dfs_dir(RavenFS_juvenile &fs, uint64_t dir_inum, bool apply,
                 ct = RFS_INO1_GET_TYPE(cino.inode->word1);
             }
             if (ct == INODE_TYPE_DIR) {
-                dfs_dir(fs, e_inum, apply, opts, st, visited, seen_file, depth + 1);
+                dfs_dir(fs, e_inum, apply, do_dirs, opts, st, visited, seen_file, depth + 1);
             } else if (ct == INODE_TYPE_REGULAR || ct == INODE_TYPE_SOFT_SYM) {
                 if (!seen_file.insert(e_inum).second) continue;
                 if (ct == INODE_TYPE_REGULAR) st.reg_files++; else st.symlinks++;
@@ -213,11 +240,12 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <device|image> [--apply] [--audit] [--max-move-blocks N] [--no-direct]\n"
                         "       [--max-file-bytes N] [--max-avg-run-bytes N] [--no-sparse-skip]\n"
-                        "  (默认 dry-run：只读挂载、扫描报告，不写盘)\n"
-                        "  三道门默认开：稀疏跳过 / >max-file-bytes 按平均段长放行；0 = 关门回退全搬)\n", argv[0]);
+                        "       [--no-wring] [--no-dirs]\n"
+                        "  (默认 dry-run：只读挂载、扫描报告，不写盘；DIR 压实仅 --apply 执行)\n"
+                        "  三段流水：① inode 面拧水 → ② DFS（DIR: fr+名字面 / 文件: 三档门）→ ③ 可选 audit\n", argv[0]);
         return 2;
     }
-    bool apply = false, do_audit = false;
+    bool apply = false, do_audit = false, do_wring = true, do_dirs = true;
     file_compact_opts_t opts{};
     opts.dry_run = true;
     opts.max_move_blocks = 0;
@@ -227,6 +255,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--audit")) do_audit = true;
         else if (!strcmp(argv[i], "--no-direct")) opts.collapse_direct = false;
         else if (!strcmp(argv[i], "--no-sparse-skip")) opts.skip_sparse = false;
+        else if (!strcmp(argv[i], "--no-wring")) do_wring = false;
+        else if (!strcmp(argv[i], "--no-dirs")) do_dirs = false;
         else if (!strcmp(argv[i], "--max-move-blocks")) {
             if (i + 1 >= argc) { fprintf(stderr, "missing value for --max-move-blocks\n"); return 2; }
             opts.max_move_blocks = strtoull(argv[++i], nullptr, 0);
@@ -240,8 +270,11 @@ int main(int argc, char **argv) {
     }
 
     printf("════════════════════════════════════════════════════════\n");
-    printf(" RavenFS v2.0 extent 文件碎片压缩器  ——  %s\n", apply ? "【APPLY 写盘】" : "【DRY-RUN 只读】");
+    printf(" RavenFS v2.0 离线综合压实器  ——  %s\n", apply ? "【APPLY 写盘】" : "【DRY-RUN 只读】");
     printf(" device: %s\n", argv[1]);
+    printf(" 流水  : ①%s拧水 → ②%sDFS → ③%s\n",
+           do_wring ? "" : "[跳过]", do_dirs ? "" : "[跳过DIR]",
+           do_audit ? "audit" : "-");
     printf(" mode  : %s   max_move_blocks=%llu\n",
            apply ? "DEFRAG(apply)" : "DEFRAG(dry-run)",
            (unsigned long long)opts.max_move_blocks);
@@ -263,8 +296,22 @@ int main(int argc, char **argv) {
     const uint64_t free_before = fs.allocator ? fs.allocator->block_free_total() : 0;
 
     stats_t st;
+
+    /* ① 拧水：inode 数据面尾部收缩（先于 DFS——释放的尾片给后续搬迁当落脚点） */
+    if (do_wring) {
+        uint64_t rel = 0;
+        result_code_t rcw = fs.inode_plane_wring_tail(&rel, !apply);
+        st.wring_ok = (rcw == RC_OK);
+        st.wring_pieces = rel;
+        printf(" ① 拧水 inode 面：%s %llu 片（%llu 块）%s\n",
+               apply ? "释放" : "可释放",
+               (unsigned long long)rel, (unsigned long long)rel * 2,
+               st.wring_ok ? "" : "  [失败]");
+    }
+
+    /* ② DFS 逐 inode：DIR 压 fr+名字面 / 文件按三档门压 */
     std::unordered_set<uint64_t> visited, seen_file;
-    dfs_dir(fs, fs.root_inum, apply, opts, st, visited, seen_file, 0);
+    dfs_dir(fs, fs.root_inum, apply, do_dirs, opts, st, visited, seen_file, 0);
 
     const uint64_t free_after = fs.allocator ? fs.allocator->block_free_total() : 0;
 
@@ -272,6 +319,12 @@ int main(int argc, char **argv) {
     printf(" 目录 dirs=%llu   REG=%llu   SYM=%llu   （其中 extent 形态=%llu）\n",
            (unsigned long long)st.dirs, (unsigned long long)st.reg_files,
            (unsigned long long)st.symlinks, (unsigned long long)st.extent_files);
+    if (apply)
+        printf(" DIR 压实：fr_ok=%llu fr_fail=%llu   rebuild_ok=%llu rebuild_fail=%llu\n",
+               (unsigned long long)st.dir_fr_ok, (unsigned long long)st.dir_fr_fail,
+               (unsigned long long)st.dir_rebuild_ok, (unsigned long long)st.dir_rebuild_fail);
+    else
+        printf(" DIR 压实：dry-run 不执行（原语无 dry-run）；--apply 时全量 fr+rebuild\n");
     printf(" extent 记录 %llu → %llu（%s %llu 条）\n",
            (unsigned long long)st.records_before, (unsigned long long)st.records_after,
            apply ? "实收省" : "可省",

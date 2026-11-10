@@ -12,6 +12,9 @@
  *      · best-fit 语义不变 / audit 全净
  *
  * 用法：ravenfs_juv_name_data_offline <device>   （已 mkfs --v1.3 镜像）
+ *       ravenfs_juv_name_data_offline <device> create  # 造 tree 名字面镜像供
+ *                                                      # rfs_compact DIR 压实 E2E
+ *       ravenfs_juv_name_data_offline <device> verify  # 校验工具压实结果
  * ═══════════════════════════════════════════════════════════════════ */
 #include "../include/ravenfs/ravenfs_audit.hpp"
 #include "../include/ravenfs/mdata_piece_caches.hpp"
@@ -89,7 +92,9 @@ static uint64_t force_tree_plane(RavenFS_juvenile &fs, uint64_t root, int grow_n
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { printf("usage: %s <device>\n", argv[0]); return 2; }
+    if (argc < 2) { printf("usage: %s <device> [create|verify]\n", argv[0]); return 2; }
+    const bool do_create = (argc > 2 && !strcmp(argv[2], "create"));
+    const bool do_verify = (argc > 2 && !strcmp(argv[2], "verify"));
     printf("══════════ 名字数据面离线规整专题  device=%s ══════════\n", argv[1]);
 
     uint64_t rc = 0;
@@ -100,6 +105,48 @@ int main(int argc, char **argv) {
         RavenFS_juvenile fs(mnt, &rc);
         if (!fs.is_mounted()) { printf("mount failed rc=%llu\n", (unsigned long long)rc); return 1; }
         const uint64_t root = RFS_ROOT_INODE_IDX;
+
+        /* ── create/verify 模式：给 rfs_compact 的 DIR 压实做 E2E 靶场 ──
+         * create：强制 root 名字面升 tree + 写 5 槽已知 pattern（供工具压实前态）。
+         * verify：期望工具已把名字面压回 direct 且 pattern 按逻辑偏移一致。 */
+        if (do_create) {
+            uint64_t occ = force_tree_plane(fs, root, 80);
+            uint64_t nd_ctl = 0, pieces = 0;
+            read_dir_ctl(fs, root, &nd_ctl, &pieces, nullptr, nullptr);
+            if (RFS_ND_CTL_IS_DIRECT(nd_ctl) != 0) { printf("create: force tree FAILED\n"); return 1; }
+            if (occ != PTR_INVALID && occ != RFS_ND_FR_CTL_PTR_INVALID) fs.block_free(occ, 2);
+            for (int i = 0; i < 5; i++) {
+                char wbuf[256];
+                memset(wbuf, 'A' + i, sizeof wbuf);
+                if (fs.name_data_write(root, (uint64_t)i * 256, 256, wbuf) != RC_OK) {
+                    printf("create: pattern write FAILED\n"); return 1;
+                }
+            }
+            juv_flush(fs);
+            printf("create: root name plane tree mode, pieces=%llu, 5 patterns written\n",
+                   (unsigned long long)pieces);
+            return 0;
+        }
+        if (do_verify) {
+            uint64_t nd_ctl = 0, pieces = 0, fr_ctl = 0, fr_cnt = 0;
+            read_dir_ctl(fs, root, &nd_ctl, &pieces, &fr_ctl, &fr_cnt);
+            const bool direct = (RFS_ND_CTL_IS_DIRECT(nd_ctl) == 1);
+            bool data_ok = true;
+            for (int i = 0; i < 5; i++) {
+                char rbuf[256];
+                memset(rbuf, 0, sizeof rbuf);
+                if (fs.name_data_read(root, (uint64_t)i * 256, 256, rbuf) != RC_OK ||
+                    rbuf[0] != (char)('A' + i) || rbuf[255] != (char)('A' + i))
+                    data_ok = false;
+            }
+            const uint64_t bad = audit_clean(fs, "verify");
+            const bool ok = direct && data_ok && bad == 0;
+            printf("verify: nd_direct=%u pieces=%llu fr_inline=%u fr_count=%llu data=%s bad=%llu -> %s\n",
+                   (unsigned)direct, (unsigned long long)pieces,
+                   (unsigned)RFS_ND_FR_CTL_IS_INLINE(fr_ctl), (unsigned long long)fr_cnt,
+                   data_ok ? "ok" : "BAD", (unsigned long long)bad, ok ? "PASS" : "FAIL");
+            return ok ? 0 : 1;
+        }
 
         /* ══ A. name_data_rebuild ══ */
         printf("\n--- A: name_data_rebuild（tree → direct 压实）---\n");

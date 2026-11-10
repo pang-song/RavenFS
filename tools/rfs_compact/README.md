@@ -1,8 +1,19 @@
-# tools/rfs_compact — RavenFS v2.0 离线「extent 文件碎片压缩」运维工具
+# tools/rfs_compact — RavenFS v2.0 离线综合压实器（上帝类二次开发）
 
-Host 侧、用户态挂载的**离线盘面修复器**：消化 REG / SOFT_SYM 的 extent 形态文件的
-**物理碎片**（逻辑连续、物理断裂的记录串），并把收敛成「单条整域」的稠密文件降级
-为 **direct**（顺带消掉 8K 区段树节点税）。契约见 `Docs/disk_layout_v2.0.md §9`。
+Host 侧、用户态挂载的**离线盘面规整器**，三段流水（2026-11-10 定案）：
+
+```
+① 拧水   inode 数据面尾部收缩（inode_plane_wring_tail）
+         只释放逻辑尾部整段空闲片；不搬 inode、内部空闲保留
+② DFS    逐 inode 压实：
+         · DIR → fr 相邻合并（≤9 条降 inline）+ 名字数据面 tree→单连续 direct
+         · REG/SOFT_SYM → 三档门（稀疏跳过 / ≤1MiB 无条件 / >1MiB 按平均
+           段长严重度）；单 extent 稠密文件零搬数坍缩 direct
+③ audit  可选：修复后全盘可达性审计
+```
+
+基于上帝类原语（`libravenfs_juvenile.a`）二次开发；本工具只负责编排 + 报表。
+盘面契约见 `Docs/disk_layout_v2.0.md §9/§11/§12`。
 
 ## 构建
 
@@ -20,18 +31,42 @@ sudo ./rfs_compact /dev/nvme0n1 --apply                     # 真正修复（rw 
 sudo ./rfs_compact /dev/nvme0n1 --apply --audit             # 修复后跑全盘 audit
 sudo ./rfs_compact /dev/nvme0n1 --max-move-blocks 65536     # 单 run 搬数上限（块；0=不限）
 sudo ./rfs_compact /dev/nvme0n1 --apply --no-direct        # 只搬数、不坍缩 direct
+sudo ./rfs_compact /dev/nvme0n1 --apply --no-wring          # 跳过①拧水
+sudo ./rfs_compact /dev/nvme0n1 --apply --no-dirs           # 跳过②中的 DIR 压实
 sudo ./rfs_compact /dev/nvme0n1 --max-file-bytes 0          # 门B 关（0=不限，回退全搬旧行为）
 sudo ./rfs_compact /dev/nvme0n1 --max-avg-run-bytes 0       # 门C 关
 sudo ./rfs_compact /dev/nvme0n1 --no-sparse-skip            # 门0 关（稀疏文件也搬）
 ```
 
 - **默认 dry-run**：`O_RDONLY` + `is_readonly=true` 只读挂载，扫描并报告
-  「extent 文件数 / 记录数(前→后) / runs / 将搬块数 / 将降 direct 数」，**不写盘**。
-- `--apply`：rw 挂载，对每个 REG/SOFT_SYM extent inode 调 `regular_file_compact`。
+  「可拧片数 / extent 文件数 / 记录数(前→后) / runs / 将搬块数 / 将降 direct 数」，
+  **不写盘**（DIR 压实原语无 dry-run，dry-run 阶段不执行）。
+- `--apply`：rw 挂载，依次跑 ① 拧水 → ② DFS（DIR: fr+名字面 / 文件: 三档门）。
 - 挂载方式 = **mmap 后端 + inode/mdata_piece 缓存**（offload），非 O_DIRECT；
   且 `param.slices_mode = DEFRAG`（block 单分片 + `alloc_hard_longest_first`）。
 
-## 算法（`RavenFS_juvenile::regular_file_compact`，实现在 `juvenile_god/file_compact.cpp`）
+## 算法（流水）
+
+### ① 拧水（inode 数据面尾部收缩）
+
+`RavenFS_juvenile::inode_plane_wring_tail`（实现在 `juvenile_god/fs_allocator.cpp`
+`inode_data_plane_t::wring_tail`）：fr 尾区间触及逻辑末端 `[x, pieces×32)` 才收，
+收缩到 `⌈x/32⌉` 片（含最后已用 inum 的整片保留）并释放尾部物理片。
+**内部空闲一律保留、不搬 inode**——fr best-fit 先吃小碎片，内部空闲是近期创建的
+缓冲；增片只在 fr 全耗尽时发生。释放前整刷 mdata_piece（尾片脏缓存先写回，防块
+复用后卸载脏写回覆盖新主）；落盘由卸载 `all_sycn` 统一收口（extent/fr 快照 +
+SB pieces + 位图全从内存态重建）。
+
+### ②a DIR：fr 压缩 + 名字数据面重建
+
+- `name_data_fr_compact`：dump 全部区间 → 相邻合并 → ≤9 条降级 inline / >9 保持 tree；
+- `name_data_rebuild`：tree 碎片映射 → 单连续 direct（pieces 不变，数据按逻辑偏移迁移）。
+
+两项原语**无 dry-run** → 仅 `--apply` 执行（dry-run 报表会注明）。
+
+### ②b 文件：extent 碎片压缩
+
+`RavenFS_juvenile::regular_file_compact`（`juvenile_god/file_compact.cpp`）：
 
 从 `sb.root_inode`（v2.0 = 0）起 **DFS 全目录树**（dentry 树下钻 `hints[0]` +
 叶链 `ptrs[2]` 枚举条目）；对每个 REG/SOFT_SYM inode：
@@ -84,6 +119,7 @@ TBW 双烧。新策略按「搬一次值不值」分档，**零搬数路径（�
 - `--apply` **就地改写盘面**。务必：① `umount` 后再跑（ctor 内有
   `device_is_kernel_mounted` 防呆，已挂载 → `RC_ERR_BUSY` 拒挂）；② 有备份或已知
   可接受风险；③ 先 dry-run 复核。
-- 工具动**元数据**（区段树节点 + inode 的 `data_root/direct_bit`）与**数据物理位置**
-  （被搬 run 的拷贝 + 旧块 free）；**洞不被物化、文件逻辑内容逐字节不变**。
-- 幂等：修过的盘再跑，`搬迁=0`（碎裂 run 已收敛为单条）。
+- 工具动**元数据**（区段树节点 + inode 的 `data_root/direct_bit`、名字面 ctl/fr、
+  全局 inode 面 pieces）与**数据物理位置**（被搬 run 的拷贝 + 旧块 free）；
+  **洞不被物化、文件逻辑内容逐字节不变**。
+- 幂等：修过的盘再跑，`拧水 0 片 / 搬迁=0`（碎裂 run 已收敛为单条）。
