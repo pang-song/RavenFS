@@ -1,42 +1,54 @@
-# RavenFS Linux KO · v0.2.0 性能计数器（重设计）
+# RavenFS Linux KO · v0.2.5 性能计数器
 
-> 2026-10-06 · 随 KO 两跳迁移（v1.2→v1.3→v2.0）重设计。承 `ravenfs-linux-ko-perf-counters-v0.1.2.md`。
-> 出口：`/proc/fs/ravenfs/<s_id>/stats`（0444，人人可读，D-11 公开面）+
-> debugfs `/sys/kernel/debug/ravenfs/<s_id>/stats`（内部探针）。二者共用 `ravenfs_stats_show`。
+> **版本绑定**：本文对应 **DKMS 包 `ravenfs-dkms` v0.2.5**（`linux/PKGBUILD: pkgver=0.2.5`，2026-11-06）。
+> **核准基准**：包内源码 `linux/pkg/ravenfs-dkms/usr/src/ravenfs-0.2.5/linux/super.c`
+> （与工作树 `linux/super.c` 的两张名字表逐行一致），并已与运行中的
+> `/proc/fs/ravenfs/nvme0n1/stats` 字段清单对拍。
+> **版本纪律**：计数器字段数/口径会随版本演进；**v0.2.5 之后的变化不在此文回写**，
+> 升级时另立同族版本文件（`-vX.Y.Z.md`），历史差异只登记在附录 A。
+>
+> 出口：`/proc/fs/ravenfs/<s_id>/stats`（0444，人人可读，D-11 公开面，含计数段 + `# state` gauge 段）
+> + debugfs `/sys/kernel/debug/ravenfs/<s_id>/stats`（内部探针，debugfs 挂载点通常 0700）。
+> 二者共用 `ravenfs_stats_show`（`linux/super.c`）。
+>
+> 修订：2026-10-06 初版（v0.2.0 重设计）· 2026-11-13 按 v0.2.5 包内代码核准并升版。
 
 ## 0. 为什么要重设计
 
 旧 v0.1.2/v0.1.3 计数器绑定「固定 inode 数组 + inode 位图 + 名字堆」的运行时：
+
 - `nh_*`（6，名字堆）—— 名字堆已删，**死组**。
 - `ic_*`（9，inode 行缓存）—— 行缓存已删（v2.0 InodeSession 走 mdata 片），多数字段**死**。
 - `ext_*`（7）—— extent 机械现服务**三族**树（文件/名字面映射/inode 面映射），单组**串味**。
 - 新面（名字数据面、全局 inode 数据面）**无任何计数器**。
 
-## 1. 结构（两段）
+## 1. 结构（两段 + state）
 
 | 段 | 位置 | 字段数 | 上报方式 |
 |---|---|---|---|
-| 主 stats | `struct ravenfs_sb_stats`（`sbi->stats`） | **93** | `RFS_STAT_INC/ADD(sb, field)` 直写 atomic64 |
-| al_ 段 | `struct ravenfs_al_stats`（`sbi->al`），下标 = `enum rfs_al_stat` | **47** | 平台中立模块经注入 `struct rfs_stat_hook` 上报；宿主 shim 累加 |
+| 主 stats | `struct ravenfs_sb_stats`（`sbi->stats`） | **111** | `RFS_STAT_INC/ADD(sb, field)` 直写 atomic64 |
+| al_ 段 | `struct ravenfs_al_stats`（`sbi->al`），下标 = `enum rfs_al_stat` | **50** | 平台中立模块经注入 `struct rfs_stat_hook` 上报；宿主 shim 累加 |
+| state 段 | 同一 seq_file 的 `# state` 子段 | 2（gauge，非累计） | `shutdown`、`md_idle_ms` 现算输出 |
 
 `BUILD_BUG_ON(sizeof == ARRAY_SIZE(names)*8)` + `AL_STAT_COUNT == ARRAY_SIZE(al_names)` 三处自守。
-**增删字段须同改：结构 + 名字表（super.c）+ 枚举（al_）。**
+**增删字段须同改：结构 + 名字表（`linux/super.c`）+ 枚举（al_）**；
+跨版本核对请用 §6 的机械命令，不要手抄数字。
 
-## 2. 主 stats 分组（110）
+## 2. 主 stats 分组（111）
 
 | 组 | 前缀 | 数量 | 变更 |
 |---|---|---|---|
 | A VFS 操作 | `op_` | 26 | 不变 |
 | B inode 会话 | `ic_` | **7** | **重设**（原行缓存 9 → v2.0 InodeSession） |
-| C mdata 片缓存 | `md_` | **25** | **扩到 god `mdp_stat` 全量对位**（+17：装配/表结构/strong/驻留 gauge；含 ko 独有 `md_drop`） |
+| C mdata 片缓存 | `md_` | **26** | 扩到 god `mdp_stat` 全量对位；含 ko 独有 `md_drop`、`md_idle_squeeze` |
 | D TTL | `ttl_` | 2 | 不变 |
 | E 块设备 IO | `io_` | 5 | 不变 |
 | G extent | `ext_` | **9** | **+ext_nd_ops/ext_idp_ops**（三族消歧） |
 | H 目录 | `dir_` | 3 | 不变 |
-| I xattr/ACL | `xa_` | 10 | 不变 |
+| I xattr/ACL | `xa_` | 10 | 不变（`xa_*` 8 + `acl_*` 2） |
 | J 错误健康 | `err_` | 6 | 不变 |
 | K 生命周期 | `life_` | 4 | 不变 |
-| L 名字堆 | `nh_` | **0** | **退役** |
+| L 名字堆 | `nh_` | **0** | **退役**（无字段、无埋点） |
 | M 名字数据面 | `nd_` | **13** | **新增** |
 
 **B `ic_`（v2.0 InodeSession，经数据面 + mdata）**：
@@ -50,7 +62,14 @@
 `nd_reclaim`（映射树数据片归还）· `nd_fr_inline`（inline 态 fr 操作）·
 `nd_fr_tree`（tree 态 fr 操作）· `nd_fr_split`（fr 叶/内分裂）· `nd_fr_retire`（空叶退役）。
 
-## 3. al_ 段分组（47）
+### 2.1 `# state` 段（gauge，不是累计计数器）
+
+| 字段 | 含义 |
+|---|---|
+| `shutdown` | 内部停机标志（0/1）；1 = 已 force-shutdown，后续操作返 `-EIO`，需 umount 重挂 |
+| `md_idle_ms` | 距最近一次 mdata get/put/mark_dirty 的毫秒数（看空闲强淘汰阈值 `idle_squeeze_seconds`） |
+
+## 3. al_ 段分组（50）
 
 | 段 | 数量 | 变更 |
 |---|---|---|
@@ -61,13 +80,14 @@
 | E 融合 | 3 | 不变 |
 | F 路由/跨片 | 3 | 不变 |
 | G checkpoint/元素池 | 5 | 不变 |
-| **H inode 数据面** | **11** | **新增** |
+| **H inode 数据面** | **14** | **新增 + 压实 3 项** |
 
 **H `al_idp_*`（v2.0 全局 inode 数据面）**：
 `locate_ok` / `locate_fail`（翻译）· `free`（释放，含融合后计数）· `grow` / `grow_pieces`
 （增片：次数 / 片数）· `fr_merge`（空闲区间融合）· `tree_dump`（同步 dump 映射）·
 `tree_build`（映射树 bulk build）· `snap_write` / `snap_read`（扁 fr 快照写/读）·
-`snap_blocks`（快照写块数）。
+`snap_blocks`（快照写块数）· `compact_ok` / `compact_fail` / `compact_pieces`
+（挂载期 inode 面压实：成功 / 失败 / 搬迁片数）。
 
 ## 4. 接线
 
@@ -84,7 +104,7 @@ extent_write.c            rfs_ext_kind_stat(sb, kind): FILE 只计 ext_*，
 纪律（承 P1/P2）：打点只 `atomic64_add`、**不参与控制流**、零分配零 I/O、可持锁；
 未注入 hook = no-op（用户态压测 / fr 单测用 `RFS_STAT_HOOK_NULL`）。
 
-## 5. guest 实测（v2.0，`/proc/fs/ravenfs/<s_id>/stats`）
+## 5. guest 实测（2026-10-06 迁移轮，v0.2.0 时点）
 
 500 短名 + 500 长名 + 删半后取增量（节选）：
 ```
@@ -99,3 +119,35 @@ al_idp_snap_write 0 -> 2          al_idp_snap_blocks 0 -> 4
 ```
 33 个新字段全数出现并随负载跳动；同轮 `audit_v20 bad_total=0`（打点零行为变化）。
 （`al_idp_grow`/`ext_idp_ops` 未动：本轮 500 文件未触 inode 面 grow / inode 映射树保持 direct。）
+
+> 上表是 **v0.2.0 时点**的历史实测；现行 v0.2.5 的字段全集以 §6 命令输出为准。
+
+## 6. 机械复核（v0.2.5）
+
+```sh
+# 主 stats 字段数（工作树 / 包内源码应一致）
+awk '/static const char \*const ravenfs_stat_names\[\]/,/^};/' linux/super.c \
+  | grep -c '"[a-z_0-9]*"'          # 111
+awk '/static const char \*const ravenfs_al_stat_names\[\]/,/^};/' linux/super.c \
+  | grep -c '"[a-z_0-9]*"'          # 50
+
+# 与包内源码对拍（打包版本 = 实际上线的代码）
+diff <(awk '/ravenfs_stat_names\[\]/,/^};/' linux/super.c) \
+     <(awk '/ravenfs_stat_names\[\]/,/^};/' \
+       linux/pkg/ravenfs-dkms/usr/src/ravenfs-0.2.5/linux/super.c)
+
+# 现场计数（163 = 111 主 + 50 al + 2 state）
+awk '!/^#/ && NF==2 {print $1}' /proc/fs/ravenfs/nvme0n1/stats | wc -l
+```
+
+## 附录 A · 版本演进对照（仅登记差异，不回写正文）
+
+| 落点 | commit / 日期 | 主 stats | al_ | 关键变化 |
+|---|---|---|---|---|
+| v0.2.0 | `6867fe2` 2026-10-06 | 93 | 47 | 计数器重设计落点；`md_`=8、`al_idp_`=11 |
+| v0.2.x | `a5f6e13` 2026-10-12 | 93 | 50 | +3 `al_idp_compact_*`（挂载期 inode 面压实） |
+| v0.2.x | `195be18` 2026-10-17 | 110 | 50 | `md_` 8→25（mdata core 重写接线） |
+| v0.2.3 起 | `96b6bce` 2026-10-26 | 111 | 50 | +`md_idle_squeeze`（空闲强淘汰） |
+| **v0.2.5（本文）** | `7de532a` 2026-11-06 | **111** | **50** | 字段数未变；包内源码核准 |
+
+> `pkgver` 只在发布 commit 升号（PKGBUILD 不会每个代码 commit 都改），故按 commit 精确锚定，不按包名推断。
