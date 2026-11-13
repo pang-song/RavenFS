@@ -82,8 +82,8 @@
   本批三接口不扩大偏离。
 - **权限简化**：Linux 的 FMODE_* / append / immutable / LFS 检查在 v1.1
   root_dir 直操语义下不存在（无 fd 无打开态）——既定简化，规格不补。
-  readonly 挂载下的写接口拒绝：**当前 pwrite 也未实现**（God_CTRL_WORD
-  READ_ONLY_MASK 未接）→ 记录为统一待办，不在本三接口内单独开洞。
+  readonly 挂载下的写接口拒绝：**当前 pwrite 也未实现**（`param.is_readonly`
+  未在写路径接线）→ 记录为统一待办，不在本三接口内单独开洞。
 - **字节粒度**：三接口全部字节寻址（非 O_DIRECT 语义；块内部分访问
   内部 read-modify-write / 部分拷贝），与 pwrite 一致。
 - **并发**：同 inode 操作互斥由调用方保证（pwrite_pipeline §11.5 同款）；
@@ -305,8 +305,8 @@ full；交头/交尾 → 缩水；交中 → mid 拆两端）。残块清零独�
    影响面：extent_root_shrink / extent_balance_from 签名或上抛通道 +
    全部调用点（map/unmap/pwrite/新三接口）收尾接线——实现轮处理，
    与 pwrite 坍缩“先 inode 后 free 旧根”纪律同构。
-2. readonly 挂载（rfs-audit）下写接口拒绝未接线（God_CTRL_WORD
-   READ_ONLY_MASK）——全系待办，punch/truncate 是写接口，规格要求挂载
+2. readonly 挂载（audit）下写接口拒绝未接线（`param.is_readonly` 未在写路径
+   检查）——全系待办，punch/truncate 是写接口，规格要求挂载
    层拒绝生效后再开放（或本批实现时顺手在写接口入口检查 is_readonly →
    RC_ERR_STATE？——P7 范围外，仅记录）。
 

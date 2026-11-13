@@ -48,9 +48,9 @@ int main(int argc, char **argv) {
 
     /* 后端模式：offload（非直写 → mmap 全 offload）/ selfreliat（直写 → 双 self_reliat）
      * selfreliat 下每次 dir_verify_tree 都会走 flush_all 同步点（写锁路径）。 */
-    bool mode_direct = false, mode_use_icache = false, mode_use_bcache = false;
+    bool mode_direct = false, mode_use_bcache = false;
     if (argc >= 5 && strcmp(argv[4], "selfreliat") == 0) {
-        mode_direct = true; mode_use_icache = true; mode_use_bcache = true;
+        mode_direct = true; mode_use_bcache = true;
     }
     const bool audit_ok = !mode_direct;   /* 审计前提：mmap 后端 */
 
@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
     uint64_t inserted = 0;
     const int long_n = 300;   /* 长名批量条数（Phase 2b 与 Phase 3 回读共用） */
 
-    linux_userspace_mount_t mnt = make_mount(argv[1], mode_direct, mode_use_icache, mode_use_bcache);
+    linux_userspace_mount_t mnt = make_mount(argv[1], mode_direct, mode_use_bcache);
     if (mnt.dev.fd < 0) { printf("open %s failed\n", argv[1]); return 2; }
 
     /* ══ Phase 0~2：挂载 → 边界 → 批量（作用域块，析构时位图全量写回） ══ */

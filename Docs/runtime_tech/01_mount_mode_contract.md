@@ -18,8 +18,8 @@
 （v2.0 起只剩 mdata_piece 一个缓存；见文首注记。）
 
 答案一句话：**挂载参数结构体是唯一真相源，构造时走两层决策树把参数翻译成
-`God_CTRL_WORD`（控制字）+ 子模块 cfg（大结构体），子模块拿到 cfg 后
-自包含初始化、自管生命周期，宿主不再隐式依赖任何内部状态。**
+子模块 cfg（大结构体），子模块拿到 cfg 后自包含初始化、自管生命周期，
+宿主不再隐式依赖任何内部状态。**
 
 ---
 
@@ -32,10 +32,9 @@ linux_userspace_mount_t           ← 顶层挂载参数束（构造唯一入参
 │   ├── lba_size_log2       ← 设备逻辑块大小 log2（512e→9，4Kn→12）
 │   ├── type                ← DEV_LOOP_IMG / DEV_NVME / DEV_SATA_* / DEV_UNKNOWN
 │   └── is_device_direct    ← 外部是否以 O_DIRECT 打开（决策树第一层的关键位）
-├── param: ravenfs_mount_param_t  ← 行为开关（v2.0 共 5 字段）
-│   ├── if_will_use_inode_cache   ← v2.0 已无 inode 自管缓存，保留字段仅兼容（god 侧未消费）
+├── param: ravenfs_mount_param_t  ← 行为开关（v2.0 共 4 字段）
 │   ├── if_will_use_mdata_piece_cache
-│   ├── is_readonly          ← true 必须配 is_device_direct=false（rfs-audit 专用）
+│   ├── is_readonly          ← true 必须配 is_device_direct=false（audit 专用）
 │   ├── allow_mounted_device ← 防呆逃生阀（默认 false=硬拒 RC_ERR_BUSY）
 │   └── slices_mode          ← RUNTIME / DEFRAG（分配器分片模式）
 └── logical_processor_count  ← **分配器**分片数推导用（真机拿真实值，测试可填任意数）
@@ -96,26 +95,12 @@ mmap 后端（非直写）:
 
 > **v2.0**：inode 缓存子模块已退役，第二层只剩一个子模块——`mdata_piece` 8K 片缓存，
 > 同时服务 B+tree 节点与 inode 数据面片（键 = 物理 FS_block，覆盖 `[0, bitmap_start)`）。
-> `if_will_use_inode_cache` 字段保留但 god 侧不再消费。
+> v1.x 的 `if_will_use_inode_cache` 字段与 `God_CTRL_WORD` 控制字已随 inode 数组/缓存
+> 一并删除（2026-11-13）；模式只由 `param` 字段直接决定。
 
 第二层的本质：**决定"谁缓存"**。mmap 后端 = 内核页缓存代劳（offload）；
 直写模式要么用户态自力更生（self_reliat，SparrowOS 嫁妆），要么完全不缓存
 （no_cache，session 自管缓冲直读盘）。
-
-### God_CTRL_WORD —— 模式位域的压缩表示
-
-```cpp
-namespace ravenfs_juvenile_god_ctrl_words_bits {
-    constexpr uint64_t READ_ONLY_MASK          = 1;  // 由 read_only_bit 控制
-    constexpr uint64_t MMAP_BACKEND_CONTROL_MASK = 2;  // 由 is_device_direct 取反无条件设置
-    constexpr uint64_t BLOCK_CACHE_ENABLE_MASK = 4;  // mmap 后端强制翻 1；直写模式=手动用户态缓存开关
-    constexpr uint64_t INODE_CACHE_ENABLE_MASK = 8;  // 同上
-};
-```
-
-控制字是两层决策树结果的位域压缩（`get_ctrl_word()` 对外暴露），供测试/审计
-快速判断"当前实例跑在什么模式组合上"，不参与运行时分派（分派走子模块的
-`backed_mode`，见 §5）。
 
 ---
 

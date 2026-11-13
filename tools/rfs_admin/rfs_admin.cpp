@@ -308,7 +308,6 @@ static bool mount_image(const std::string &path, bool readonly, FsHandle &h,
     mnt.dev.lba_size_log2 = (uint8_t)__builtin_ctz((unsigned)lba);
     mnt.dev.type = DEV_UNKNOWN;
     mnt.dev.is_device_direct = false;       /* 普通文件 / 只读 → mmap 后端 */
-    mnt.param.if_will_use_inode_cache = true;
     mnt.param.if_will_use_mdata_piece_cache = true;
     mnt.param.is_readonly = readonly;
     mnt.param.slices_mode = SLICES_MODE_RUNTIME;

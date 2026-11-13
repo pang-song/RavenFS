@@ -78,7 +78,6 @@ struct ravenfs_mount_device_t{
     bool is_device_direct;  /* 外部是否以 O_DIRECT 打开 */
 };
 struct ravenfs_mount_param_t{
-    bool if_will_use_inode_cache;//警告：若is_device_direct==false则这个bit最好开着，不开缓存的话，相应的inode_session会一次性读4k,因为nvme盘一次至少一个LBA,也就4k,多线程下UC模式两个访问访问到同一个缓存行不同Inode到时候等着写竞争吧
     bool if_will_use_mdata_piece_cache;
     bool is_readonly;       /* true=只读挂载（rfs-audit），须配 is_device_direct=false */
     bool allow_mounted_device = false; /* 防呆逃生阀：设备已被内核挂载时仍继续（默认 false=硬拒 → RC_ERR_BUSY）。仅供取证等极端场景；正常恒定 false */
@@ -91,12 +90,6 @@ struct linux_userspace_mount_t{
     ravenfs_mount_device_t dev;
     ravenfs_mount_param_t param;
     uint32_t logical_processor_count;//自己想办法，找地方读取,测试时可以填任意数，但真上实际机器那就想办法拿真实数据
-};
-namespace ravenfs_juvenile_god_ctrl_words_bits{
-    constexpr uint64_t READ_ONLY_MASK=1;//由read_only_bit控制
-    constexpr uint64_t MMAP_BACKEND_CONTROL_MASK=2;//由ravenfs_mount_device_t.is_device_direct取反无条件设置这个bit,以及那个bit为1时无条件整个盘从0 offset处mmap,后续各段考虑从那个窗口切就行了
-    constexpr uint64_t BLOCK_CACHE_ENABLE_MASK=4;//MMAP_BACKEND_CONTROL_MASK为1时强制这个bit翻1,虽然内核会做缓存但是上层业务的预取，写回,失效是有意义的，MMAP_BACKEND_CONTROL_MASK=0时这个位为1则手动用户态缓存，为0则相应的session直接分配内存，硬读
-    constexpr uint64_t INODE_CACHE_ENABLE_MASK=8;//同上
 };
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -217,9 +210,6 @@ public:
 
     /* ── 调试 ── */
     void dump_info() const;                     /* SB/几何/位图占用率/根节点 */
-    uint64_t get_ctrl_word(){
-        return God_CTRL_WORD;
-    }
 
     /* ══════════════════════════════════════════════════════════
      * 可达性审计（新模型；2026-09-30 重写，取代旧 audit_inode 模块）
@@ -241,7 +231,6 @@ public:
     result_code_t audit_fsck_root(audit_walk_report_t *rep = nullptr, FILE *out = stdout,
                                   bool verbose = false, bool repair = false);
 private:
-    uint64_t God_CTRL_WORD;
     enum regular_file_type_t{
     inline_file,direct,extent
     };

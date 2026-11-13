@@ -77,7 +77,6 @@ static linux_userspace_mount_t make_mount(const char *path, bool readonly) {
     m.dev.lba_size_log2 = (uint8_t)__builtin_ctz((unsigned)lba);
     m.dev.type = DEV_NVME;
     m.dev.is_device_direct = false;
-    m.param.if_will_use_inode_cache = true;
     m.param.if_will_use_mdata_piece_cache = true;
     m.param.is_readonly = readonly;
     m.param.slices_mode = SLICES_MODE_DEFRAG;

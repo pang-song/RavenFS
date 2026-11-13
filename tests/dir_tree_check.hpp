@@ -55,7 +55,6 @@ inline int g_pass = 0, g_fail = 0;
  * direct=false → mmap 后端（缓存全 offload；可达性审计前提）；
  * direct=true  → 按 use_*_cache 选 self_reliat / no_cache。 */
 inline linux_userspace_mount_t make_mount(const char *path, bool direct = false,
-                                          bool use_inode_cache = false,
                                           bool use_block_cache = false)
 {
     linux_userspace_mount_t mnt{};
@@ -66,7 +65,6 @@ inline linux_userspace_mount_t make_mount(const char *path, bool direct = false,
     mnt.dev.type = DEV_UNKNOWN;
     mnt.dev.is_device_direct = direct;
     mnt.param = {};
-    mnt.param.if_will_use_inode_cache = use_inode_cache;
     mnt.param.if_will_use_mdata_piece_cache = use_block_cache;
     mnt.logical_processor_count = 1;
     return mnt;

@@ -40,7 +40,6 @@ static linux_userspace_mount_t make_mount(const char *path) {
     mnt.dev.type = DEV_UNKNOWN;
     mnt.dev.is_device_direct = false;
     mnt.param = {};
-    mnt.param.if_will_use_inode_cache = true;
     mnt.param.if_will_use_mdata_piece_cache = true;
     mnt.logical_processor_count = 1;
     return mnt;

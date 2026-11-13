@@ -50,11 +50,11 @@ int main(int argc, char **argv) {
     if (del_count < 0) del_count = 0;
     /* 后端模式：offload（非直写 → mmap 全 offload）/ nocache（直写 → 双 no_cache）/
      * selfreliat（直写 → 双 self_reliat 用户态缓存） */
-    bool mode_direct = false, mode_use_icache = false, mode_use_bcache = false;
+    bool mode_direct = false, mode_use_bcache = false;
     if (argc >= 5 && strcmp(argv[4], "nocache") == 0) {
         mode_direct = true;
     } else if (argc >= 5 && strcmp(argv[4], "selfreliat") == 0) {
-        mode_direct = true; mode_use_icache = true; mode_use_bcache = true;
+        mode_direct = true; mode_use_bcache = true;
     }
     const bool audit_ok = !mode_direct;   /* 审计前提：mmap 后端 */
     /* Phase 2S：大规模长名乱序压测条数（0 = 跳过）。固定种子，可复现。 */
@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
            "════════════════════════════════════════════════\n",
            argv[1], batch_n,
            del_count > 0 ? "bisect（只删前若干条）" : "全部删除",
-           mode_direct ? (mode_use_icache ? "selfreliat（直写+双self_reliat）"
+           mode_direct ? (mode_use_bcache ? "selfreliat（直写+self_reliat）"
                                           : "nocache（直写+双no_cache）")
                        : "offload（mmap后端）",
            (long long)long_stress_n);
@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
     uint64_t rc = 0;
     uint64_t inserted = 0;   /* 树内短名条目数（长名 phase 自带记账） */
 
-    linux_userspace_mount_t mnt = make_mount(argv[1], mode_direct, mode_use_icache, mode_use_bcache);
+    linux_userspace_mount_t mnt = make_mount(argv[1], mode_direct, mode_use_bcache);
     if (mnt.dev.fd < 0) { printf("open %s failed\n", argv[1]); return 2; }
 
     {

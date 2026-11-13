@@ -53,7 +53,6 @@ static linux_userspace_mount_t make_mount(const char *path) {
     mnt.dev.lba_size_log2 = (uint8_t)__builtin_ctz((unsigned)lba);
     mnt.dev.type = DEV_NVME;
     mnt.dev.is_device_direct = false;
-    mnt.param.if_will_use_inode_cache = true;
     mnt.param.if_will_use_mdata_piece_cache = true;
     mnt.param.slices_mode = SLICES_MODE_DEFRAG;   /* 与工具一致 */
     mnt.logical_processor_count = 1;
