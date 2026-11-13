@@ -1,21 +1,25 @@
 # RavenFS → Linux KO：虚拟机环境准备实录（ext4 金标准 + ESP）
 
-> 2026-09-26 · Raven · **状态：已完成并冷启验证通过**
-> 定位：`Docs/linux/ravenfs-linux-ko-acceptance-plan.md` §3「独立虚拟机系统」的**落地实录**（含实测坑）。
-> 操作脚本在 `linux/vm/`（**该目录已 gitignore**：脚本 + 磁盘不入仓）；凭证在 `linux/vm/creds/`（guest-only，亦不入仓）。
+> 建立：2026-09-26 · 修订：2026-11-13（v2.0 时代对齐）
+> **定性**：**现行环境说明 + 历史搭建实录**。搭建过程与「坑」仍然有效；
+> §6 已按现行状态刷新（原「下一步（T3 入口）」节已作废）。
+> 定位：独立 VM 环境的落地记录（原 `Docs/linux/ravenfs-linux-ko-acceptance-plan.md` §3；
+> 该文档已退役，取回：`git log --all --diff-filter=D -- Docs/linux/ravenfs-linux-ko-acceptance-plan.md`）。
+> 操作脚本在 `linux/vm/`（**该目录已 gitignore**：脚本 + 磁盘不入仓，仅本机可见）；
+> 凭证在 `linux/vm/creds/`（guest-only，亦不入仓）。
 
 ---
 
-## 1. 结论
+## 1. 结论（2026-09-26 搭建完成）
 
 用**官方 live ISO + 标准工具（`pacstrap`/`arch-chroot`/`bootctl`）**，在**零宿主 sudo**、**近乎零下载**的条件下，
 把 Arch 装进 `linux/vm/disks/`：
 
-| 件 | 产物 | 状态 |
+| 件 | 产物 | 状态（2026-09-26 快照） |
 |---|---|---|
 | ext4 金标准根 | `disks/root-ext4.qcow2`（32G，label `ravenext4`） | ✅ 冷启到 multi-user；`ssh -p 2222` 可进 |
 | ESP | `disks/esp.img`（512M，FAT32，标签 `RAVENESP`） | ✅ systemd-boot + kernel + initramfs；fallback `EFI/BOOT/BOOTX64.EFI` |
-| ravenfs 试验盘 | `disks/root-ravenfs.qcow2`（32G） | ✅ **仍空白**（T3 才 `mkfs.ravenfs`） |
+| ravenfs 试验盘 | `disks/root-ravenfs.qcow2`（32G） | ✅ 当时空白；**其后已用于 v1.3 / v2.0 各轮 mkfs+mount+压测** |
 | 基线快照 | `qemu-img snapshot` tag `base-ext4` + `esp.img.bak-<date>` | ✅ |
 
 **成本实测**：复用宿主 `/var/cache/pacman/pkg`（9p 只读注入）→ 需下载 **≈18 MiB**（仅 4 个版本漂移包），
@@ -36,6 +40,7 @@
 → 宿主 qemu-img snapshot -c base-ext4 root-ext4.qcow2
 ```
 完整命令级步骤见 `linux/vm/install-ext4-root.md`；调研拆解（路线 A/B 对比、成本）见 `linux/vm/INSTALL_PLAN.md`。
+（二者均在 gitignore 的 `linux/vm/` 内，仅本机可见。）
 
 ---
 
@@ -58,11 +63,11 @@
 
 ---
 
-## 6. M1 阶段新增实测坑（2026-09-26，ko 挂载骨架实跑）
+## 4. M1 阶段新增实测坑（2026-09-26，ko 挂载骨架实跑）
 
 > 场景：在 ext4 金标准 guest 内**就地编译并 insmod ravenfs.ko**（宿主 sudo 不可用，全程 guest root）。
 
-1. **ko 必须在 guest 内编译**：guest 内核 `7.2.6-arch2-1` ≠ 宿主 `7.2.3-1-vfio` → 宿主编的 `.ko` 会被 vermagic 拒。
+1. **ko 必须在 guest 内编译**：当时 guest 内核 `7.2.6-arch2-1` ≠ 宿主 `7.2.3-1-vfio` → 宿主编的 `.ko` 会被 vermagic 拒。
    命令：`make -C /usr/lib/modules/$(uname -r)/build M=/opt/ravenfs/linux modules`。
 2. ⚠️ **别用 `pacman -Sy`**：会把 `linux-headers` 拉到最新（实测 7.2.7）≠ 运行内核 7.2.6 → `build/` 目录版本不匹配。
    正解：从归档装对齐版 `pacman -U https://archive.archlinux.org/packages/l/linux-headers/linux-headers-7.2.6.arch2-1-x86_64.pkg.tar.zst`。
@@ -77,7 +82,7 @@
 
 ---
 
-## 4. 验收证据（对齐 §2.1/§2.2 中不依赖 `ravenfs.ko` 的项）
+## 5. 验收证据（2026-09-26，对齐 §2.1/§2.2 中不依赖 `ravenfs.ko` 的项）
 
 - `test -f /boot/EFI/BOOT/BOOTX64.EFI` ✅（fallback）
 - `/boot/vmlinuz-linux` + `/boot/initramfs-linux.img` 在 ESP ✅
@@ -89,9 +94,18 @@
 
 ---
 
-## 5. 下一步（T3 入口）
+## 6. 现行状态（2026-11-13 复核）
 
-- `ravenfs.ko` 仍 **未开工**（`linux/Makefile` 是 TODO）→ 首个可动手项 = **mount 骨架**。
-- 就绪后：在 ext4 根里 `mount -t 9p ... hostshare /host` → `/host/install-ravenfs-module.sh`（就地编译 + `insmod`）
-  → `/host/run-t3.sh`（`mkfs.ravenfs` → 克隆构建 ravenfs 根 → 加 loader entry）。
-- ⚠️ `ravenfs.ko` 必须匹配运行内核；进 initramfs 需 `MODULES=(ravenfs)` + `mkinitcpio -P`。
+- **`ravenfs.ko` 已交付**：DKMS 包 `ravenfs-dkms` `pkgver=0.2.5`（`linux/PKGBUILD`，2026-11-06）；
+  不再有「`linux/Makefile` 是 TODO / ko 未开工」的状态。
+- **v2.0 guest 闸门已过**（2026-10-06）：mkfs v2.0 → mount → churn → 并发/sync 风暴，`audit_v20 bad_total=0`。
+  原记录文件 `Docs/linux/ko-v20-guest-gate.md` 已按「时效已过」删除，需要原文时从 git 历史取回：
+  `git log --all --diff-filter=D -- Docs/linux/ko-v20-guest-gate.md`。
+- **T3（mkfs + mount）已完成**：试验盘已参与多轮测试。近期 test-run（本机 `linux/vm/test-runs/`，gitignore）：
+  `20261017-164157-mdata-ioctl`、`20261017-174135-d17-owner`、`20261023-200750-d4-direct-io`、`20261023-203603-d4-direct-io`。
+- **内核基线**：搭建时宿主 `7.2.3-1-vfio` / guest `7.2.6-arch2-1`；**2026-11-13 实测宿主已升 `7.2.10-1-vfio`**。
+  guest 版本以启动后 `uname -r` 为准——**永远 guest 内编译再测**（纪律 §6 红线）。
+- **常用脚本**（`linux/vm/share/`，本机可见）：`install-ravenfs-module.sh`（就地编译 + insmod）、
+  `run-t3.sh`（mkfs → 克隆构建 ravenfs 根 → loader entry）、`d4-direct-io.sh`（D-4 专项矩阵）、
+  `v20-stress.sh` / `v20-mt.sh`（v2.0 压测）、`audit_v20`（审计尺）。
+- **入 initramfs**：需 `MODULES=(ravenfs)` + `mkinitcpio -P`；DKMS 包自带 `/etc/mkinitcpio.conf.d/ravenfs.conf`。
