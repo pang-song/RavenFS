@@ -185,7 +185,7 @@ public:
     result_code_t root_dir_direct_file_pwrite(const char *name,uint64_t offset,uint64_t len,void*buf);//左闭右开区间
     /* root_dir 文件数据接口（punch_hole/truncate/pread）：受理 = REGULAR only
      * （dir→RC_ERR_IS_DIR；SOFT_SYM→RC_ERR_STATE）；字节粒度（非 O_DIRECT）；
-     * 规格：Docs/punch_truncate_pread_spec.md */
+     * 规格：Docs/runtime_tech/punch_truncate_pread_spec.md */
     result_code_t root_dir_direct_file_punch_hole(const char *name,uint64_t offset,uint64_t len);
     result_code_t root_dir_direct_file_trunacate(const char *name,uint64_t len_new);
     /* 左闭右开区间；*out_bytes = 实际读字节数（EOF 短读/越界读=0，Linux 短读语义） */
@@ -269,10 +269,10 @@ private:
     /* 增大 = 上调 size（pwrite 空写骨架：phase1/1.5 分配判别 + 物化 + 零垫底 +
      * phase4；extent 态纯 size 推进零分配），缩小内部编译为 punch_hole 的尾巴
      * 打洞条件 + 形态出口（坍缩 direct / ≤160 强制回迁 inline）——
-     * 规格 Docs/punch_truncate_pread_spec.md §6 */
+     * 规格 Docs/runtime_tech/punch_truncate_pread_spec.md §6 */
     result_code_t direct_file_trunacate(uint64_t inode_idx,uint64_t len_new);
     /* 左闭右开区间；*out_bytes = 实际读字节数（EOF 短读/越界读=0，Linux 短读语义）
-     * 规格 Docs/punch_truncate_pread_spec.md §4 */
+     * 规格 Docs/runtime_tech/punch_truncate_pread_spec.md §4 */
     result_code_t direct_file_pread(uint64_t inode_idx,uint64_t offset,uint64_t len,void*buf,uint64_t*out_bytes);//左闭右开区间
     /* 归零回收（link_count==0 时的 REG/SOFT_SYM 全量空间回收，2026-09-07 补票）：
      * 按 ftype 分流 —— inline：inode 内联数据随槽释放（destroy 时先清零数据域）；
@@ -292,7 +292,7 @@ private:
                                        const file_compact_opts_t &opts,
                                        file_compact_report_t *out = nullptr);
     result_code_t dir_lookup(uint64_t inode_idx,const char *name, uint64_t *out_inum);
-    /* pwrite 五段管线 phase1：资源预分配 + 区间规划（pwrite_pipeline.md §5）。
+    /* pwrite 五段管线 phase1：资源预分配 + 区间规划（Docs/runtime_tech/pwrite_pipeline.md §5）。
      * 入参 inode = 磁盘 inode 内存映像指针（调用方 InodeSession 作用域内、会话存活期
      * 有效；self_reliat 后端 get 占坑 accessor 防淘汰，见 inode_cache_radix.hpp）。
      * 本函数纯读映像（不 dirty）；phase4 提交由调用方另开 session 调整字段写回。
@@ -324,7 +324,7 @@ private:
      * 资产清空（inode 槽仍在，供回迁写）；失败返回错误码（IO/STATE）。 */
     result_code_t file_data_release(regular_file_type_t shape, uint64_t data_root,
                                     uint64_t fsize, bool destroy_data);
-    /* 建空根叶（2026-09-09，pwrite_pipeline.md §9 缺口原语补票）：phase2 物化
+    /* 建空根叶（2026-09-09，Docs/runtime_tech/pwrite_pipeline.md §9 缺口原语补票）：phase2 物化
      * 第一步（inline/direct → extent 跃迁开树）。alloc 2 块（8K 节点，align 2^1）
      * + meta 初始化（根叶，entry_count=0，parent_ptr.ptr=owner_inode_idx 审计锚，
      * ptrs[0..2]=PTR_INVALID —— 文件树根无链表无 ".."）。root_blk 出参。
@@ -358,7 +358,7 @@ private:
      * inode 缓存机械；一律 InodeSession（见 inode_cache_radix.hpp）。
      * 内部调用点：InodeSession s(&inode_io, inum)。 */
 
-    /* detach 原语对（2026-09-06，pwrite_pipeline.md §9）：
+    /* detach 原语对（2026-09-06，Docs/runtime_tech/pwrite_pipeline.md §9）：
      * root_blk in/out —— 入 = 当前树根，出 = 操作后根（根裂建新根 / 根收缩更迭经引用带出）；
      * owner_inode_idx 降级为纯审计锚（根 meta parent_ptr.ptr = "."，只写不读），
      * 不触发任何 inode I/O —— inode.data_root 回写权收归调用方提交点（direct_file
@@ -373,7 +373,7 @@ private:
      * 三分支。phase2 回滚（逆序账本 = 整删 + 贴尾裁）与 punch_hole 段化删除共用。 */
     result_code_t extent_unmap_range_loose(uint64_t &root_blk, uint64_t owner_inode_idx, const extent_t &ext);
 
-    /* 激进重建原语（2026-09-07 落地；融合策略演进史见 Docs/pwrite_pipeline.md §1/§2）
+    /* 激进重建原语（2026-09-07 落地；融合策略演进史见 Docs/runtime_tech/pwrite_pipeline.md §1/§2）
      * 整树范围：叶链收集全部记录 → 可并对全并 → 均分重打包（每节点 168..337）→
      * 自下而上构建新树 → free 旧树 → root_blk 换新根。
      * 失败原子性：新树全部节点建成前旧树只读；任何分配失败 = free 新节点、旧树无损。

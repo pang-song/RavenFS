@@ -8,7 +8,7 @@
  *      是 detach 的预期行为），随后用 phase5_commit() 一次回写模拟提交点收口；
  *   3. 全树审计（audit_run）从 live root_blk 出发，锚校验仍验证 owner 穿透。
  *
- * 2026-09-07 世界观同步（融合演进史见 Docs/pwrite_pipeline.md §1/§2）：map 只左融合——
+ * 2026-09-07 世界观同步（融合演进史见 Docs/runtime_tech/pwrite_pipeline.md §1/§2）：map 只左融合——
  * 同叶 GLB 紧贴 && phys 连续 → 扩长不插记录。本文件 A/C 组构造含大量
  * "紧贴 + phys 连续"序列，断言从"纯插不并（7bde35c）"迁到"左并"：
  * [0,4)p100 + [4,6)p104 → [0,6)p100 单条（原 2 条）；填洞同理。

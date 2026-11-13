@@ -124,9 +124,9 @@ std::vector<uint64_t>                     leaked_inodes;    /* 已分配 ∧ 不
 `tools/rfs_fsck` 消费这两个字段：**只读挂载**判定 → 结构面守门（btree / inode /
 namedata / inodeplane / xattr / multi_ref / multi_claim / unprotected 全 0 才放行，
 否则拒绝且零写盘）→ **rw 挂载**执行 `block_free` / `inode_free` → `all_sycn` 落盘
-→ 同会话复验（leaked=0 / unprotected=0）。语义依据：§9 翻转写序的崩溃窗口
-（位图先亮、inode 未翻）= 孤儿块，回收安全；结构面不净时 DFS 有盲区，误回收会
-摧毁活数据，故宁拒绝。
+→ 同会话复验（leaked=0 / unprotected=0）。语义依据：`disk_layout_v2.0.md`
+§15 不变量 15（翻转写序）的崩溃窗口（位图先亮、inode 未翻）= 孤儿块，回收安全；
+结构面不净时 DFS 有盲区，误回收会摧毁活数据，故宁拒绝。
 
 ---
 
@@ -141,7 +141,8 @@ visit_ino(inum, parent):
   ├─ DIR:  lc==2+子目录数 / size==条目数；名字数据面（映射树+fr）；dentry 树 DFS（认领节点+条目）；
   │        先序下钻子目录（父=本目录 inum，校验子目录根 ptrs[1]=='..'==parent）
   ├─ REG/LNK: size 解码 inline/direct/extent（extent 则区段树 DFS）
-  ├─ FIFO/CHR/BLK/SOCK: 不变量 26（size==0 ∧ data_root==PTR_INVALID）
+  ├─ FIFO/CHR/BLK/SOCK: 不变量 12（size==0 ∧ data_root==PTR_INVALID ∧ 无树；
+  │                        `disk_layout_v2.0.md` §15 #12；另有 #16 type 值域）
   └─ xattr_ptr != 哨兵 → 认领块 + magic/refcount/blocks 校验
 ```
 
@@ -177,8 +178,8 @@ B+树递归核 `audit_walk_btree` 沿用旧模型的全部结构不变量检查�
   `audit_dir_inode` / `audit_file_inode` 全部退役（模型不兼容，留旧即双模型）。
 - **保留旧方法名**：无（唯一入口 `audit_dfs_root`）。
 - **消费者迁移**：`tests/audit_check.hpp`（`audit_clean`）、`tools/rfs_compact.cpp`、
-  `tests/test_pwrite_big.cpp` 已迁；`tests/test_audit_inode.cpp` 退役 →
-  `tests/test_audit_dfs.cpp`。
+  `tests/test_pwrite_big.cpp` 已迁（该测试已于 2026-10-17 随 v1.x 清理删除）；
+  `tests/test_audit_inode.cpp` 退役 → `tests/test_audit_dfs.cpp`。
 
 ## 8. 实测（2026-09-30，64MB 镜像）
 

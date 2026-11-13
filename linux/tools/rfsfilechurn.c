@@ -7,7 +7,7 @@
  * ── 目的 ─────────────────────────────────────────────────────────────────
  * M4.2 的 buffered 写 = `write_iter` + `iomap_begin(WRITE)` 立刻分配（D-M4-6）+
  * 三态迁移（inline↔extent，D-M4-8）+ `i_blocks` 随写更新。M4.3 追加 **truncate / punch_hole**
- * （`punch_truncate_pread_spec.md`；D-M4-11 拒 KEEP_SIZE 纯预留）。此压测在挂载点内对若干
+ * （`Docs/runtime_tech/punch_truncate_pread_spec.md`；D-M4-11 拒 KEEP_SIZE 纯预留）。此压测在挂载点内对若干
  * 文件做 N 轮随机 `write/pwrite` + `ftruncate` + `fallocate(PUNCH_HOLE|KEEP_SIZE)`，并用
  * **影子模型**（每文件一份期望字节缓冲 + 一个「写过」位图）记录期望内容；每轮结束 `pread`
  * 回读逐字节比对（写过区=填充字节，未写区=洞/被 punch/截断区=0）。

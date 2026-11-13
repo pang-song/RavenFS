@@ -20,7 +20,7 @@ RavenFS_juvenile::regular_file_type_t RavenFS_juvenile::ftype(raven_Inode_t *ino
 /* ═══════════════════════════════════════════════════════════════════
  * dfprealloc_and_plan — pwrite 五段管线 phase1：资源预分配 + 区间规划
  *
- * 设计总纲见 Docs/pwrite_pipeline.md §5/§5.1（2026-09-08 定案 + 09-09 拍板）。
+ * 设计总纲见 Docs/runtime_tech/pwrite_pipeline.md §5/§5.1（2026-09-08 定案 + 09-09 拍板）。
  * 一句话：为写域中「纯新段」（空洞/增长/物化块）预分配物理块，吐出升序
  * affect_extents 账本；inode 恒未动，失败逆序 free 整账本。
  *
@@ -287,7 +287,7 @@ result_code_t RavenFS_juvenile::dfprealloc_and_plan(raven_Inode_t *inode, uint64
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- * extent_new_root_leaf — 建空根叶（phase2 物化第一步，pwrite_pipeline.md §9 补票）
+ * extent_new_root_leaf — 建空根叶（phase2 物化第一步，Docs/runtime_tech/pwrite_pipeline.md §9 补票）
  *
  * alloc 2 块（8K 节点，align 2^1）→ extent_node_meta_init（根叶 count=0，
  * 审计锚 owner_inode_idx）→ ptrs[0..2] = PTR_INVALID（文件树根无链表无 ".."）。
@@ -317,7 +317,7 @@ result_code_t RavenFS_juvenile::extent_new_root_leaf(uint64_t owner_inode_idx, u
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- * direct_file_pwrite — pwrite 五段管线总装（pwrite_pipeline.md 全文）
+ * direct_file_pwrite — pwrite 五段管线总装（Docs/runtime_tech/pwrite_pipeline.md 全文）
  *
  * 形态决策内嵌（phase1.5 不独立成函数，09-09 拍板）：保 direct ⇔ 非树态
  * 且 affect 形状满足（inline 迁出 = 1 段 0 起始；direct = 空 或 1 段尾贴）；
@@ -828,7 +828,7 @@ result_code_t RavenFS_juvenile::regular_file_reclaim(uint64_t inode_idx, bool de
     return RC_OK;
 }
 /* ═══════════════════════════════════════════════════════════════════
- * direct_file_pread — 文件数据读（纯读零副作用，规格 punch_truncate_pread_spec.md §4）
+ * direct_file_pread — 文件数据读（纯读零副作用，规格 Docs/runtime_tech/punch_truncate_pread_spec.md §4）
  *
  * 契约（Linux filemap_read 对齐，R2/R3/R4/R6）：
  *   - len==0 → RC_OK，*out_bytes=0（不发 IO）
@@ -1152,7 +1152,7 @@ result_code_t RavenFS_juvenile::file_data_release(regular_file_type_t shape, uin
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- * direct_file_punch_hole — 打洞（KEEP_SIZE，恒不写 size；规格 punch_truncate_pread_spec.md §5）
+ * direct_file_punch_hole — 打洞（KEEP_SIZE，恒不写 size；规格 Docs/runtime_tech/punch_truncate_pread_spec.md §5）
  *
  * 契约（Linux ext4 punch_hole 对齐，P3/P4/P5/P6/P7）：
  *   - REG only：DIR → RC_ERR_IS_DIR；SOFT_SYM → RC_ERR_STATE
@@ -1351,7 +1351,7 @@ result_code_t RavenFS_juvenile::direct_file_punch_hole(uint64_t inode_idx, uint6
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- * direct_file_trunacate — 截断（命名 typo 保持现名，P8；规格 punch_truncate_pread_spec.md §6）
+ * direct_file_trunacate — 截断（命名 typo 保持现名，P8；规格 Docs/runtime_tech/punch_truncate_pread_spec.md §6）
  *
  * 语义分流（§6.1）：== size → RC_OK no-op；> size → 增大（§6.5）；< size → 缩小（§6.2/6.3/6.4）。
  *

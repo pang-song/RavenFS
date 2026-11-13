@@ -1,13 +1,21 @@
 > ⚠️ **已退役（2026-09-30）**：本文档描述的「枚举全 inode + 侧账本反推」模型已由
 > **可达性审计（`audit_dfs_root`）** 取代 —— 见 `Docs/audit_dfs_design.md`。
 > 代码（`audit_ctx_t`/`audit_begin`/`audit_inode`/`audit_filesystem` 等）已移除。
-> 保留本文仅作历史设计留档。
+> > 保留本文仅作历史设计留档。
+>
+> **2026-11-13 补注：本文全部契约引用已失效。** 上游 `disk_layout_v1.1.md` /
+> `block_model.md` / `disk_struct_v1.1.hpp` 均已随 v1.x 清理删除（2026-10-17，
+> commit `7df9455`）；现行真值 = `Docs/disk_layout_v2.0.md`（§8 inode / §9 三态 /
+> §15 不变量 / §3 几何）。v2.0 已不存在 **inode 数组、inode 位图、名字堆**三组概念
+> （inode 归全局数据面，长名归每目录名字数据面 §11）；`type` 为 **type:6**
+> （FIFO=1 / CHR=2 / DIR=4 / BLK=6 / REG=8 / LNK=10 / SOCK=12，§8.2），DIR
+> `link_count` = 2 + 直属子目录数（§8.6）。下文正文保留 v1.x 原貌。
 
 # RavenFS — `audit_inode` 静态合法性审计 设计基线
 
 > 2026-09-10 定稿（设计方 Raven，据 Sparrow 五轮口径确认）。
 > 角色：**内部测试/调试手段**（不对外、不修复、只读静态审阅）。
-> 上游契约：`disk_layout_v1.1.md`（§3 三型 inode / §4 B+树节点 / §7 名字堆 / §10 不变量）、
+> 上游契约（**均已删除**）：`disk_layout_v1.1.md`（§3 三型 inode / §4 B+树节点 / §7 名字堆 / §10 不变量）、
 > `block_model.md`（§3 几何 / §6 bitmap 自描述）、`disk_struct_v1.1.hpp`（结构真值）。
 > 关联：`runtime_tech/01_mount_mode_contract.md`（readonly mmap 后端 = rfs-audit）。
 
@@ -18,7 +26,9 @@
 1. **进上帝类的模块**：审计不是外部类，是 `RavenFS_juvenile` 的一组成员方法
    （代码落 `juvenile_god/audit.cpp`）。直接复用背后的：
    - 几何字段（`total_blocks` / `bitmap_start` / `inode_array_base` / `inode_bm_base` …）
-   - 双位图内存态（`block_test` / `inode_test`）
+     ——前两项 v2.0 仍在；`inode_array_base` / `inode_bm_base` 属 v1.x（v2.0 无 inode
+     数组/位图，`disk_layout_v2.0.md` §3/§12）
+   - 双位图内存态（`block_test` / `inode_test`）——v2.0 仅块位图一套
    - 块/节点 I/O 与缓存（`read_buff` / `inode_read` / `mdata_piece_session`）
 2. **复用存储设施，不复用导航逻辑**：节点 I/O 走 `mdata_piece_session`（= 复用缓存），
    但 DFS / GLB / 路由校验**自己重新推导**，**绝不调** `dentry_Bptree_walk` /
@@ -117,15 +127,20 @@ struct audit_ctx_t {
 
 ## 3. `audit_inode` 单 inode 分派
 
+> 以下为 **v1.x 值域**（`type:2` 分派；`DIR=1 / REG=0 / SOFT_SYM=2`，`type==3` 非法）。
+> v2.0 改为 **type:6**：`DIR=4 / REG=8 / LNK=10`，值域 `{1,2,4,6,8,10,12}`，
+> 无"3 非法"这一说法（`disk_layout_v2.0.md` §8.2 / §15 #11）。
+
 读 256B 槽（`raven_Inode_t` 载体，dir 时按 `raven_dir_Inode_t` 重解），按 `type:2` 分派：
 
 | type | 审计内容 |
 |------|----------|
-| **DIR (1)** | 字段一致性（`data_root` 有效 + 8K 对齐；`link_count==size+2`；`size==0⇔lc==2`）<br>名字堆 10 描述符 + 占用率<br>**dentry B+tree DFS**（§4）；每条 entry：`ref_count[child]++`、`inode_test(child)` 查悬挂、长名指针归属校验 |
+| **DIR (1)** | 字段一致性（`data_root` 有效 + 8K 对齐；`link_count==size+2`【v1.x；v2.0 = 2 + 直属子目录数，§8.6】；`size==0⇔lc==2`）<br>名字堆 10 描述符 + 占用率【v1.x；v2.0 无名字堆，长名走名字数据面 §11】<br>**dentry B+tree DFS**（§4）；每条 entry：`ref_count[child]++`、`inode_test(child)` 查悬挂、长名指针归属校验 |
 | **REG (0) / SOFT_SYM (2)** | `size ≤ 160` → **inline**（**只依 size，`direct_bit` 显式忽视**；`data_root` 残留 ≠PTR_INVALID → **黄牌**）<br>`size > 160 ∧ direct_bit` → **direct**：`data_root` 连续区 `[base, base+ceil(size/4096))` 认领 + 落界<br>`size > 160 ∧ !direct_bit` → **extent**：**区段 B+tree DFS**（§4） |
 | **type == 3** | `inode_bad++`（非法 type，硬错） |
 
-> `data_root` 残留按黄牌：置该 inode 标志位，不 hard bad（不变量 23 的 fsck 清理另说）。
+> `data_root` 残留按黄牌：置该 inode 标志位，不 hard bad（v1.x 不变量 23 的 fsck
+> 清理另说；v2.0 对应 §15 不变量 10——fsck 以 size 为真值清理）。
 
 ---
 
@@ -198,6 +213,8 @@ struct audit_log_t {
 
 ## 6. 名字堆占用率（要报）
 
+> **v1.x 机制**（v2.0 无名字堆，长名走每目录名字数据面 `§11`）；本节仅存历史。
+
 每激活堆一行：`dir_inum`、`slot`、`log2_gran`、`log2_bits`、位图面/数据面块区间、
 `used_bits/total_bits`（占用率）；并与该目录长名 entry 数交叉核对。
 描述符自洽：未激活 = 双指针 52 位全 1 且 log2==63；激活 = log2 合法
@@ -210,7 +227,7 @@ struct audit_log_t {
 
 1. `claim_bits` vs `block_test`：claim 未亮=`leaked_blocks`；亮未 claim（剔
    `[meta_tail]`+`backup_blocks`）=`orphan_blocks`；重入=`double_claim`
-2. `ref_count[inum]` vs `link_count`（DIR: `size+2`；REG/SYM: ref）→ `link_mismatch`
+2. `ref_count[inum]` vs `link_count`（DIR: `size+2`【v1.x；v2.0 = 2 + 直属子目录数】；REG/SYM: ref）→ `link_mismatch`
 3. 可达性：`inode_test` ∧ `ref_count==0` ∧ ≠root → `orphan_inodes`；
    dentry→`!inode_test` → `dangling_refs`
 4. `..` 对账：dir 根 `ptrs[1]` vs `parent_of` → `dotdot_mismatch`
@@ -220,7 +237,8 @@ struct audit_log_t {
 ## 8. 与现有 test 侧 audit helper 的关系
 
 `tests/test_extent_fusion.cpp`（`audit_node`/`audit_chain`/`audit_run`）、
-`test_pwrite_big.cpp`、`test_extent_loose_stress.cpp` 里的 audit 是**原型**：
+`test_pwrite_big.cpp`、`test_extent_loose_stress.cpp` 里的 audit 是**原型**
+（三者均已随 v1.x 清理删除，2026-10-17）：
 - 从 test 侧 hack（`#define private public` + 直摸 `mdata_piece_session`）→
   类内正式入口（复用位图/缓存）；
 - 从"只管 extent 树结构"→ 补三型分派 / 名字堆 / 对账 / 分级日志；
@@ -236,14 +254,17 @@ struct audit_log_t {
   `<chrono>`/`<sstream>` 可访问性雷（gcc16）；`ravenfs_juvenile.hpp` 只前置声明。
 - 实现：`juvenile_god/audit.cpp`，加入 `juvenile_god/CMakeLists.txt` 的 `add_library`。
 - 入口（`ravenfs_juvenile.hpp` public）：`audit_begin` / `audit_inode` / `audit_filesystem`。
-- 测试：`tests/test_audit_inode.cpp`（干净盘 / 建内容 / 单 inode / 人工污染命中 → 9/0）；
+- 测试（**v1.x 时代清单**；`test_audit_inode` / `name_heap*` / `pwrite_smoke` /
+  `pread_smoke` / `punch_truncate_smoke` / `extent_*` 等多已随 2026-10-17 清理删除）：
+  `tests/test_audit_inode.cpp`（干净盘 / 建内容 / 单 inode / 人工污染命中 → 9/0）；
   `tests/audit_check.hpp` 提供 `audit_clean(fs, tag)` 横切封装。
 - 已融入的既有测试（末尾追加 `audit_clean` 调用）：insert / delete / extent_walk /
   extent_unmap_loose / extent_ops / extent_fusion / name_heap / pwrite_smoke /
   pread_smoke / punch_truncate_smoke / pwrite_phase1 / pwrite_big /
   extent_loose_stress / name_heap_stress。
 - 运行模式：`is_readonly=true` + `is_device_direct=false`（rfs-audit 静态 mmap 只读）
-  或普通 mmap 挂载均可；真盘 `/dev/nvme1n1` 已验（1.8T / inode-count 262144）。
+  或普通 mmap 挂载均可；真盘 `/dev/nvme1n1` 已验（1.8T / inode-count 262144
+  ——**v1.x 固定 inode 数组几何**；v2.0 inode 数 = 片数×32，初始 1024）。
 
 ### 9.1 实测结论（2026-09-10）
 

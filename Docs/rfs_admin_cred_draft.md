@@ -50,6 +50,8 @@
   - `lookup_path / ensure_parent / ls / put / mkdir / rm / cpout / cpin /
     truncate / find` 插检查；新增 `chmod / chown`
 - `tools/rfs_admin/README.md` §4.1 记录契约与 §5 多用户示例。
+  （rfs_admin 挂载 v2.0 盘，inode 读写走 `InodeSession`——见
+  `disk_layout_v2.0.md` §17.2。）
 
 ## 5. 待冷却观察
 

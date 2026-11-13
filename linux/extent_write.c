@@ -1048,7 +1048,7 @@ int ravenfs_extent_insert(struct super_block *sb, u64 ino, u64 *root_io,
 /* ══════════════════════════════════════════════════════════════════
  * M4.3：区段树**删除 / 欠载平衡 / 根收缩**（旧根延迟 free）
  *
- * 依据：Docs/punch_truncate_pread_spec.md §5/§6/§7（**P10✓ 旧根延迟 free**）；
+ * 依据：Docs/runtime_tech/punch_truncate_pread_spec.md §5/§6/§7（**P10✓ 旧根延迟 free**）；
  *       Docs/disk_layout_v1.1.md §5.3 + §10 不变量 31–36（阶 337 / 左 168 / 欠载 <168 /
  *       合并 ≤337 / 深度 64）；m4-research/C-god-extent.md §2.7/§2.8（god 机械伪规格）。
  * 范式：linux/dentry_node.c（node_balance / root_shrink / 上溯；同机械，阈值换 337/168）。

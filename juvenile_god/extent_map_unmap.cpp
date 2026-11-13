@@ -48,7 +48,7 @@
  * 演进史：
  *   - 2026-09-03 内建自动融合（左并/右并/跨界）→ F 组测试实证不完备
  *     （f1d 跨界左并盲区 / F2 融合致欠载叶不回收）→ 7bde35c 降级为纯插；
- *   - 2026-09-06 定案（演进史见 Docs/pwrite_pipeline.md §1/§2）：map 只左融合（同叶
+ *   - 2026-09-06 定案（演进史见 Docs/runtime_tech/pwrite_pipeline.md §1/§2）：map 只左融合（同叶
  *     GLB 单对）+ 全量融合归激进重建（extent_rebuild_tree）；
  *   - 2026-09-07（晚）叶内四形态完备换代：左融合推广为同叶 L/R 双判定（纯插 /
  *     左融合 / 右融合 / 双融合三合一），叶内 canonical 合并义务全覆盖；跨界
@@ -367,7 +367,7 @@ result_code_t RavenFS_juvenile::extent_split_cascade(
  *           子树 max 不变 → 父链零刷新（refresh 短路兜底）。零分配；
  *   tail  = 贴尾挖 [rec.end-ext.length, rec.end)：原地 length 减（剩头段）。
  *           count 不变 → 无欠载无分裂 → 零分配零失败面 —— phase2 左并
- *           回滚的落点（逆序账本保证每步裁切恒贴尾，见 pwrite_pipeline.md §6）；
+ *           回滚的落点（逆序账本保证每步裁切恒贴尾，见 Docs/runtime_tech/pwrite_pipeline.md §6）；
  *   mid   = 真中间挖洞：左段留原槽缩尾（tail 式，零结构）+ 右段新插
  *           glb+1 位 → 唯此分支有插入 → 满叶（337）需预算 depth+1 先分配
  *           （失败 = 树零改动真原子，同 map 原子性）→ 缩尾+腾槽插入同

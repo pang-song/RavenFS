@@ -1,7 +1,11 @@
 # RavenFS — punch_hole / truncate / pread 规格（Linux VFS 对照定案 · 2026-09-09 起草）
 
 > 状态：**2026-09-09 拍板定案**（P1✓P2✓P3✓P4✓P6✓P9✓P10✓；P5/P7/P8 未拍
-> 待定，见 §9）。pwrite 已过测（e97d318），direct_file 系列剩 3 接口。
+> 待定，见 §9）。**2026-11-13 复核：三接口已全部落地**——`direct_file_pread`
+> （`ravenfs_juvenile.hpp:276`）、`direct_file_punch_hole`（`:268` /
+> `direct_file_ops.cpp:1155`）、`direct_file_trunacate`（`:273` /
+> `direct_file_ops.cpp:1354`）；`root_dir_*` 四件套 public 包装已补齐
+> （`ravenfs_juvenile.hpp:185-192`，2026-10-17，commit `0489cd7`）。P5/P7/P8 仍悬。
 > 本文定**契约与语义**（Linux VFS 对齐），
 > 机械实现依据不重复：punch/truncate 复用 `pwrite_pipeline.md`（五段管线 +
 > §10 复用语义），本文补齐 Linux 对照、边界裁决、形态×操作矩阵、失败/崩溃
@@ -38,7 +42,7 @@
 | T5 | **增大**：纯 i_size 推进，**零分配**（稀疏）；旧 EOF 残块 [oldsize, 块上界) 清零（stale 防泄漏，注释「exposing stale on-disk data」）；mtime/ctime | ext4_setattr inode.c:6071-6079（!shrink 分支 + ext4_block_zero_eof） | 增大无物理需求 → v1.1 决策空间见 P4 |
 | T6 | inline 数据增大跨内联容量 → 必须物化（ext4: ext4_convert_inline_data） | ext4_setattr inode.c:6030 | RavenFS 判据同构（size 跨 160 须迁出），见 P4 |
 | T7 | 缩到同值：无语义变化（ext4 仍跑 ext4_truncate 清 prealloc；RavenFS 无 prealloc） | ext4_setattr inode.c:6172 | len_new == size → RC_OK no-op |
-| T8 | 缩到 0：全释放，文件变空（块形态可保留，ext4 不回迁 inline） | ext4_truncate 全删路径 | **RavenFS 无此自由**：size≤160 判据强制回迁 inline（§5.4，disk_layout §10.24 已定） |
+| T8 | 缩到 0：全释放，文件变空（块形态可保留，ext4 不回迁 inline） | ext4_truncate 全删路径 | **RavenFS 无此自由**：size≤160 判据强制回迁 inline（§5.4，`Docs/disk_layout_v2.0.md` §9 已定） |
 
 ### 1.3 punch hole（vfs_fallocate + ext4_punch_hole + 实测）
 
@@ -73,8 +77,8 @@
   Linux 语义：symlink 本身无 read/write/ftruncate/fallocate，open 默认跟随
   到 target，而 v1.1 无路径跟随解析——按 name 直操 symlink inode ≠ 任何
   Linux 合法操作）。
-  差异备注：pwrite 现状仍放行 SOFT_SYM（direct_file_ops.cpp:365 检查
-  REG||SOFT_SYM）——既有偏离，将来 readlink/跟随解析落地时统一收紧，
+  差异备注：pwrite 现状仍放行 SOFT_SYM（`direct_file_ops.cpp:361-362`
+  检查 REG||SOFT_SYM）——既有偏离，将来 readlink/跟随解析落地时统一收紧，
   本批三接口不扩大偏离。
 - **权限简化**：Linux 的 FMODE_* / append / immutable / LFS 检查在 v1.1
   root_dir 直操语义下不存在（无 fd 无打开态）——既定简化，规格不补。
@@ -86,10 +90,10 @@
   本三接口不开锁。
 - **参数防御**：offset+len / len_new 溢出 → RC_ERR_STATE（同 pwrite）；
   len==0 / len_new==size / offset≥size 等空操作 → RC_OK。
-- **root_dir_* 包装层**（现状：四件套 public 包装**全部未实现**，测试经
-  `#define private public` 直调 internal）：包装 = dir_lookup(name) →
-  RC_ERR_NOT_FOUND 上抛 → internal 直传。三接口的包装随本批补齐（P6），
-  模式与 direct_file_pwrite 的既有 root_dir 层一致。
+- **root_dir_* 包装层**（现状：四件套 public 包装**已补齐**，2026-10-17，
+  `ravenfs_juvenile.hpp:185-192`，commit `0489cd7`）：包装 = dir_lookup(name) →
+  RC_ERR_NOT_FOUND 上抛 → internal 直传，模式与 direct_file_pwrite 的既有
+  root_dir 层一致。
 - **错误码映射**（Linux errno → RC_*）：
 
 | Linux | 场景 | RC |
@@ -122,7 +126,7 @@ result_code_t root_dir_direct_file_pread(const char *name, uint64_t offset,
    - offset+len 溢出 → RC_ERR_STATE（R6）
    - offset ≥ size → RC_OK，*out_bytes=0（R2，非错误）
    - 否则 *out_bytes = min(len, size-offset)（R3，EOF 短读）
-3. 按 ftype 形态分流（判据 disk_layout §3.2 / ftype()）：
+3. 按 ftype 形态分流（判据 `Docs/disk_layout_v2.0.md` §9 / ftype()）：
    - **inline**（size≤160）：源 = inode.inline_data[offset..]，memcpy
      min(len, size-offset)（size 定界，永不越 160 数组）。
    - **direct**：物理公式 base+b、块内偏移 b%4096（§3.2 直指）；
@@ -136,7 +140,8 @@ result_code_t root_dir_direct_file_pread(const char *name, uint64_t offset,
 4. 实现提示（不构成本文契约）：逐块遍历可接受；命中段连续多块时可
    read_buff 批量优化（非必须，正确性优先）。
 5. 测试互验意义：pread 落成后，pwrite 测试的"验证器 = 可信内部原语
-   组合、不做接口互验"（test_pwrite_smoke 头注）可**升级为 pread 互验**
+   组合、不做接口互验"（`test_pwrite_smoke` 头注，该文件已于 2026-10-17
+   随 v1.x 清理移除）可**升级为 pread 互验**
    ——两接口各自单测保底后互验是有效差分（P7 测试规划）。
 
 ## 5. punch_hole 规格
@@ -168,7 +173,7 @@ result_code_t root_dir_direct_file_pread(const char *name, uint64_t offset,
 | extent | 残块清零；无记录触碰（洞区本就是洞）→ 可能零树操作 | 逐记录 loose（§5.4） |
 
 > direct + 整块域非空 → 恒 extent：洞使单 run 失去 [0,ceil(size)) 全覆盖，
-> direct 不可表示（disk_layout §3.2 / §10.24「打洞产生块级洞 → extent」）。
+> direct 不可表示（`Docs/disk_layout_v2.0.md` §9「写洞 / 打洞产生块级洞 → extent」）。
 > **punch 无 phase4 坍缩出口**（不写 size；KEEP_SIZE；洞不可恢复）——
 > 出口形态 = 保留段 ≥1 条的 extent 或空树。与 pwrite（保 direct/坍缩
 > 双出口）的根本差异：punch 不改 size，physical 事实不可坍缩。
@@ -237,12 +242,12 @@ full；交头/交尾 → 缩水；交中 → mid 拆两端）。残块清零独�
 
 ### 6.3 出口判定
 
-1. **len_new ≤ 160 → 强制回迁 inline**（T8 推论 + disk_layout §10.24）：
+1. **len_new ≤ 160 → 强制回迁 inline**（T8 推论 + `Docs/disk_layout_v2.0.md` §9）：
    读回 [0, len_new)（源 = 现形态 phys/树）→ 释放全部外置资产（direct
    run / extent 树+数据块，机械同 regular_file_reclaim 但不 free inode 槽）
    → inode 一次写：size=len_new、data_root=PTR_INVALID、direct_bit=0、
    inline_data=[0,len_new) 内容。
-   禁止"只打尾洞不搬回"（§10.24：size≤160 却外置映射 = 不一致态，fsck
+   禁止"只打尾洞不搬回"（§15 不变量 10：size≤160 却外置映射 = 不一致态，fsck
    以 size 为真值清残留——格式判据决定，无选择）。
 2. **160 < len_new（direct 态）→ 直接缩 run**：无树操作——释放
    [base+newceil, base+oldceil) 连续块 → inode 写：size=len_new（base/
@@ -254,8 +259,9 @@ full；交头/交尾 → 缩水；交中 → mid 拆两端）。残块清零独�
    （写 size + data_root=base + direct_bit=1，后置 free 旧根，先 inode 后
    free——孤儿语义，pwrite_pipeline §8 同款）；否则留树（写 size +
    data_root=新根(可能更迭) + direct_bit=0）。
-   与 disk_layout §10.24「truncate 缩至 >160 态不变…extent→direct 不做」
-   冲突 → 以 09-08 定案（pwrite_pipeline §2/§10）为准，§9 P9 同步修订布局文档。
+   现行盘面契约已明确允许出口缩水（`Docs/disk_layout_v2.0.md` §9「extent → direct：
+   不做主动迁移，但**提交期允许出口缩水**」）——与 pwrite_pipeline §2/§10 的
+   phase4 出口坍缩同一条纪律，无冲突。
 
 ### 6.5 truncate 增大（上调大小，P4✓ 定案 2026-09-09）
 
@@ -288,8 +294,9 @@ full；交头/交尾 → 缩水；交中 → mid 拆两端）。残块清零独�
 
 ## 7. 既有设计缺口（三接口继承，规格显式声明）
 
-1. **extent_root_shrink free 时序**（extent_balance.cpp:261）——**P10✓ 定案
-   （2026-09-09）：调换顺序，旧根延迟 free**。现状：根收缩在 unmap/map
+1. **extent_root_shrink free 时序**（`juvenile_god/extent_balance.cpp:298`）——**P10✓ 定案
+   （2026-09-09）：调换顺序，旧根延迟 free**。**截至 2026-11-13 仍未接线**：
+   `extent_balance.cpp:298` 仍是内联 `block_free(old_root, 2)`。现状：根收缩在 unmap/map
    中途发生，旧根 `block_free(old_root,2)` 先于调用方 inode.data_root
    提交 → 崩溃/失败窗口 = inode 指已 free 旧根 = **悬挂**（非孤儿，最坏
    形态）。定案：更迭时旧根**不 free**，随 root_blk& 一并上抛，由调用方
@@ -319,34 +326,37 @@ full；交头/交尾 → 缩水；交中 → mid 拆两端）。残块清零独�
 - **P1✓ pread 加出参 `uint64_t *out_bytes`**（短读语义必须可表达；§4 签名已定）。
 - **P2✓ SOFT_SYM 拒收**（对齐 Linux：symlink 本身无 read/write/ftruncate/fallocate；
   返回 RC_ERR_STATE；§3）。pwrite 现状放行 SOFT_SYM 属既有偏离，记录待统一收紧。
-- **P3✓ 新增 `RC_ERR_IS_DIR`**（dir 目标三接口拒用；枚举落 disk_struct_v1.1.hpp）。
+- **P3✓ 新增 `RC_ERR_IS_DIR`**（dir 目标三接口拒用；枚举现行落点
+  `include/ravenfs/rc.hpp:45`；原 `disk_struct_v1.1.hpp` 已随 v1.x 清理删除）。
 - **P4✓ truncate 增大 = 上调大小**（§6.5）：非静默忽略。inline ≤160 补零推进；
   inline >160 迁出复用 pwrite 分配/判别机械（用户拍板方向“像 pwrite 前两个
   phase”）；direct 增长段同 pwrite direct 增长；extent 纯 size 推进零分配（真稀疏）。
 - **P5 未拍**：punch 整体原子性待定（草案默认 = 逐记录原子 + 部分生效可接受，
   §5.4 论证；拍板前实现按此草案走）。
-- **P6✓ root_dir_* public 包装不补**（VFS 内路径解析未建，测试照旧
-  `#define private public` 直调 internal；四件套包装留待 VFS 层）。
+- **P6✓ root_dir_* public 包装**（原裁"不补"；**2026-10-17 反转补齐**，
+  `ravenfs_juvenile.hpp:185-192`，commit `0489cd7`——反转原因缺 commit msg
+  上下文，待确认）。
 - **P7 未拍**：测试形态待定（草案：发烟级三接口单测 + pread↔pwrite 互验升级）。
+  实际曾按草案落地 `test_pread_smoke` / `test_punch_truncate_smoke`（2026-09），
+  两文件已于 2026-10-17 随 v1.x 清理移除——正式拍板记录待确认。
 - **P8 未拍**：`trunacate` typo 保持现名（改名留待后续批处理；实现内注释可标注）。
 
 配套修订（已随拍板执行 / 待执行）：
-- **P9✓** disk_layout_v1.1.md §10 不变量 24 已修订：尾部元数据写回提交期判定——
+- **P9✓** disk_layout_v1.1.md §10 不变量 24 已修订（原文已随 v1.x 删除）；
+  修订结论已并入 `Docs/disk_layout_v2.0.md` §9：尾部元数据写回提交期判定——
   extent 严格单条且全覆盖 [0,ceil(size)) → 缩水 direct；不做主动/重建式迁移。
 - **P10✓** root_shrink 旧根延迟 free 定案（§7.1）：窗口从悬挂劣化为孤儿 2 块；
   实现轮接线（影响 map/unmap/pwrite/新三接口收尾）。
 
 ## 10. 测试规划（P7 拍板后细化）
 
-## 10. 测试规划（P7 拍板后细化）
-
-- 发烟级（首批，对齐 test_pwrite_smoke 规模 106 断言级）：
+- 发烟级（首批，规模对齐已删的 `test_pwrite_smoke` 106 断言级）：
   - pread：三形态 × {整块读/跨块/块内偏移/洞读 0/EOF 短读/越界读 0/零长}；
   - punch：三形态 × {单块内/非对齐跨块/贴头/贴尾/越 EOF/offset≥size/全洞}，
     断言洞读 0 + 洞外数据保留 + size 不变 + 形态判定（direct 保/物化）；
   - truncate：{等值 no-op/缩小不跨 160/direct 缩 run/extent 收敛坍缩/
     强制回迁 inline（含 160 边界）/缩到 0}；
-  - 验证器沿用 pwrite 策略（可信内部原语组合），preaad 就位后升级互验。
+  - 验证器沿用 pwrite 策略（可信内部原语组合），pread 就位后升级互验。
 - 压测级：punch 混沌乱序 + 树形态差分账本（复用 loose_stress 骨架）。
 
 ---

@@ -412,7 +412,7 @@ out:
 /* ══════════════════════════════════════════════════════════════════
  * M4.3：truncate / punch_hole / fallocate（+ setattr 壳）
  *
- * 依据：Docs/punch_truncate_pread_spec.md §5（punch）/§6（truncate）/§7（旧根延迟 free）；
+ * 依据：Docs/runtime_tech/punch_truncate_pread_spec.md §5（punch）/§6（truncate）/§7（旧根延迟 free）；
  *       Docs/linux/ravenfs-linux-ko-M4-data-spec.md §8（提交点/写序）、§11（M4.3）、
  *       D-M4-11（拒 `FALLOC_FL_KEEP_SIZE` 纯预留）、D-M4-14（inline 语义）；
  *       Docs/disk_layout_v1.1.md §10 不变量 22–25。

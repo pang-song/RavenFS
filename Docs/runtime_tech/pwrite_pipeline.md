@@ -1,12 +1,14 @@
 # RavenFS — direct_file_* 直写管线（五段式 · 2026-09-08 定案）
 
 > 本文只承载**当前设计**，历史过程稿/决策演进已扬（git 历史可追溯）。
-> 代码主体未落地：`direct_file_ops.cpp` 仅 ftype + `regular_file_reclaim` + 骨架注释；
-> 底层 extent 原语已落地（§9）。本文是 `direct_file_pwrite` / `direct_file_punch_hole` /
-> `direct_file_trunacate` 的实现总纲，供续写，不依赖会话记忆。
+> **状态（2026-11-13）：已落地**——`direct_file_pwrite` 五段总装 2026-09-09
+> （commit `8630250`）；`punch_hole` / `trunacate` / `pread` 复用同一管线
+> （见 `punch_truncate_pread_spec.md`）。**本文是 god `direct_file_*` 的现行
+> 实现契约**：`juvenile_god/direct_file_ops.cpp`、`include/ravenfs/ravenfs_juvenile.hpp`
+> 按节号引用，改本文须同步代码注释。
 >
-> 配套判据（不重复）：`disk_layout_v1.1.md` §3.2（三态解码判据：size 优先，
-> data_root 取值退出）+ §10（不变量）+ 修订日志；三态：inline（size ≤ 160，
+> 配套判据（不重复）：`Docs/disk_layout_v2.0.md` §9（三态解码：size 优先，direct 位
+> 参与、`data_root` 不参与）+ §15（不变量清单）；三态：inline（size ≤ 160，
 > 数据在 `inline_data`）/ direct（直指连续区间）/ extent（区段树，337 阶）。
 >
 > 2026-09-08 定案（Sparrow 拍板）：**形态决策独立成 phase1.5**——不再为 7 条状态
@@ -205,6 +207,10 @@ phase4（phase3 不碰树）。
 
 ## 9. 底层现状（已落地）
 
+> 下列测试文件（`test_extent_fusion` / `test_extent_unmap_loose` /
+> `test_extent_loose_stress`）已于 2026-10-17 随 v1.x 清理删除；断言数为当时
+> 记录。现行回归见 `tests/test_extent_ops.cpp` 等。
+
 - **extent 原语 detach**：`extent_map_range / extent_unmap_range_loose / extent_rebuild_tree`
   收 `root_blk&` in/out，owner 纯审计锚（根 meta "."），零 inode I/O；根更迭引用带出。
   unmap 家族唯一接口 = loose（2026-09-07 extent_unmap_range 退役并入其 full 分支：
@@ -261,7 +267,9 @@ data_root = PTR_INVALID——禁止只打尾洞不搬回（会造成 size ≤ 16
 8. ~~phase4 出口坍缩接线~~ → 已随总装落地（判定 + 先 inode 后 free 根顺序纪律）
 
 待补：pwrite 管线级联集成测试（phase1 → 判别 → map → phase3 → phase4，含三态
-迁移矩阵 + 坍缩触发 + NO_BLOCK 注入），以及 punch_hole/truncate 复用接线。
+迁移矩阵 + 坍缩触发 + NO_BLOCK 注入）。punch_hole/truncate 复用已接线
+（`juvenile_god/direct_file_ops.cpp:1172` / `:1373`），当时的专项测试文件
+（`test_pread_smoke` / `test_punch_truncate_smoke`）已于 2026-10-17 随 v1.x 清理移除。
 
 ---
 
