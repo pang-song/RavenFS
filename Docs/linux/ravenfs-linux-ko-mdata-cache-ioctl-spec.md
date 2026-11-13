@@ -1,6 +1,8 @@
-# RavenFS Linux KO · mdata 缓存强淘汰 ioctl 契约（v1.1）
+# RavenFS Linux KO · mdata 缓存强淘汰 ioctl 契约（契约版本 v1.1）
 
 > **状态**：已实现（2026-10-17）；本文件是该 ioctl 的**唯一对外契约**。
+> **版本口径**：标题的 v1.1 是**契约版本**，与盘面 v1.x 无关（盘面现行 v2.0）。
+> **运行态**：§10.2 第 1–7 项已于 2026-10-17 在 guest 全 PASS；**第 8 项（空闲自动触发）待执行**。
 > **v1.1（2026-10-17）**：ioctl ABI 不变；新增 **TTL 空闲自动触发**
 > （静置 `idle_squeeze_seconds` 后由 TTL work 调用 `SQUEEZE_LOWLOAD`，§4.8）。
 > **代码入口**：`include/linux/ravenfs_mdata_ioctl.h`（UAPI）+ `linux/mdata_cache_ioctl.c`（处理器）
@@ -26,7 +28,7 @@
 | 典型错误 | `-EPERM` / `-EFAULT` / `-EINVAL` / `-EROFS` / `-ENOTTY` / `-EIO` |
 | 结果 | `rows_reaped` / `tables_freed` / `table_bytes_freed` / `write_errors` |
 | 幂等 | 是；可重复调用，无累积状态 |
-| 自动触发 | 空闲触发（v1.1）：TTL work 在静置 `ravenfs_idle_squeeze_seconds`（默认 30s）后调用一次 `LOWLOAD`；**无压力触发/shrinker** |
+| 自动触发 | 空闲触发（v1.1）：TTL work 在静置 `idle_squeeze_seconds`（默认 30s）后调用一次 `LOWLOAD`；**无压力触发/shrinker** |
 
 ---
 
@@ -264,6 +266,7 @@ u64 cutoff = now - age_ns;
 - 观测：`md_idle_squeeze`（触发次数）、`md_idle_ms`（当前静置毫秒）；
   行/表回收仍看 `md_reap_strong` / `md_table_free` / `md_table_del_bytes`。
   注意 `md_reap_strong` 只在 `rows_reaped > 0` 时累加，0 行摘表不会体现在它上面。
+- 参数默认值、运行期改法与其它旋钮：见 `ravenfs-linux-ko-runtime-knobs.md`。
 
 ---
 
@@ -455,7 +458,7 @@ gcc -std=gnu11 -Wall -Wextra -Werror -I include/linux \
     tools/rfs_cachectl.c -o rfs_cachectl
 ```
 
-### 9.2 现成 CLI（`rfs_cachectl`，v0.2.2 起随包安装到 `/usr/bin`）
+### 9.2 现成 CLI（`rfs_cachectl`，v0.2.3 起随包安装到 `/usr/bin`）
 
 ```sh
 # 压力档：回收所有可回收行（无视 TTL）
@@ -497,7 +500,7 @@ ioctl 贡献；以 ioctl 返回的 `rows_reaped`/`table_bytes_freed` 为本次�
 
 | 项 | 结果 |
 |---|---|
-| 核心单测 `tests/test_mdata_cache_core.c` | 930 pass / 0 fail（含空闲时间戳用例） |
+| 核心单测 `tests/test_mdata_cache_core.c` | 930 pass / 0 fail（2026-10-17 运行值，含空闲时间戳用例；复跑：`make -C tests test_mdata_cache_core && ./build/tests/...`，以测试目录实际产物路径为准） |
 | ASan + UBSan（leak detect） | 930 pass / 0 fail |
 | TSan（并发烟测） | 930 pass / 0 fail，无 race |
 | UAPI 头用户态编译（`sizeof == 48`） | 通过 |
@@ -506,9 +509,10 @@ ioctl 贡献；以 ioctl 返回的 `rows_reaped`/`table_bytes_freed` 为本次�
 | 独立 kbuild 烟测 | `rfs_mdata_probe.ko` 构建成功 |
 | 生产模块 `make -C linux` | `ravenfs.ko` 构建成功，无 warning/undefined/duplicate |
 
-### 10.2 运行时验收（待执行）
+### 10.2 运行时验收（1–7 已执行；8 待执行）
 
-在 QEMU guest 内（`linux/vm`）执行：
+**已执行（2026-10-17，guest）**：证据目录 `linux/vm/test-runs/20261017-164157-mdata-ioctl/`
+（`summary.md` 结论总表 0–7 项全 PASS；`linux/vm/` 已 gitignore，仅本机可见）。覆盖：
 
 1. `insmod ravenfs.ko` → `/proc/filesystems` 出现 `ravenfs`；
 2. `mkfs.ravenfs` + `mount -t ravenfs`；
@@ -517,15 +521,16 @@ ioctl 贡献；以 ioctl 返回的 `rows_reaped`/`table_bytes_freed` 为本次�
 5. `rfs_cachectl <mnt> pressure` → 0-ref 行回收、`tables_freed > 0`（RADIX），
    前后 stats 的 `md_resident_del_bytes`/`md_table_del_bytes` 增量与 ioctl 结果对得上；
 6. 非 root 调用 → `-EPERM`；ro 挂载 → `-EROFS`；未知命令 → `-ENOTTY`；
-7. `dmesg` 无 UAF/警告；卸载后重挂载，数据/审计一致；
-8. **空闲自动触发（v1.1）**：`touch`/`find` 产生冷行 → 静置
-   `ravenfs_idle_squeeze_seconds`（默认 30s，可临时调小到 5s 验收）→
+7. `dmesg` 无 UAF/警告；卸载后重挂载，数据/审计一致。
+
+**待执行（第 8 项，v0.2.3 起）**：**空闲自动触发**：`touch`/`find` 产生冷行 → 静置
+   `idle_squeeze_seconds`（默认 30s，可临时调小到 5s 验收）→
    `md_idle_squeeze` +1、`md_table_del_bytes`/`md_resident_del_bytes` 上涨；
    同一空闲期不重复触发；有新访问后再次静置可再触发；ro 挂载不触发；
    与并发 `rfs_cachectl pressure` 同时跑无 UAF/死锁（`squeeze_lock` 串行）；
-   `ravenfs_idle_squeeze_seconds=0` 时完全不触发。
+   `idle_squeeze_seconds=0` 时完全不触发。
 
-**在运行时验收完成前，本契约只能声明“构建/单测已通过”，不能声明“端到端已验证”。**
+**口径**：本契约的 1–7 项已端到端验证；第 8 项（空闲自动触发）尚未运行态验收，不得据此声明已验。
 
 ---
 
@@ -546,7 +551,7 @@ ioctl 贡献；以 ioctl 返回的 `rows_reaped`/`table_bytes_freed` 为本次�
 8. **`md_reap_strong` 已与普通 TTL 的 `md_reap` 分离**。
 9. **compat 未 runtime 验证**：结构无指针、32/64 布局一致，理论上
    `compat_ptr_ioctl` 足够，但未跑 32 位用户态。
-10. **运行时验收未执行**：见 §10.2。
+10. **运行时验收 1–7 已执行（2026-10-17）；第 8 项（空闲自动触发）未执行**：见 §10.2。
 11. **空闲判据只看 mdata 访问**：VFS 缓存命中但不触碰 mdata 的负载会被判空闲
     （此时 mdata 缓存确实无新活动，回收是安全的）；判定滞后上限 1s（粗粒度写时间戳）。
 12. **空闲阈值与 `wb_age` 独立**：默认 30s < 60s，可能提前同步写回脏行，产生额外
@@ -579,7 +584,7 @@ ioctl 贡献；以 ioctl 返回的 `rows_reaped`/`table_bytes_freed` 为本次�
 | ioctl 处理器 | `linux/mdata_cache_ioctl.c` |
 | fops 接线 | `linux/super.c`（`ravenfs_dir_operations` / `ravenfs_file_operations`） |
 | FS 装配 | `linux/mdata_cache_adapter.c`（mount/umount 注入面 + TTL 的 reap/wb/squeeze 后端） |
-| 空闲触发 | `linux/cache_ttl.c`（`ravenfs_idle_squeeze_seconds`，调用 `ops->squeeze`） |
+| 空闲触发 | `linux/cache_ttl.c`（`idle_squeeze_seconds`，调用 `ops->squeeze`） |
 | 核心算法 | `linux/mdata_cache_core.c`（`ravenfs_mdata_reap_expired_strong` / `ravenfs_mdata_discard_all`） |
 | 核心契约 | `include/linux/ravenfs_mdata_cache_core.h` |
 | 用户态工具 | `tools/rfs_cachectl.c`（构建/安装：`tools/Makefile`） |
