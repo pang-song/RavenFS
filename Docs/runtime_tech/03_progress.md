@@ -1,19 +1,24 @@
 # 03 chunk 化懒加载改制 — 施工进度（防失落盘）
 
-> 规格：`Docs/runtime_tech/03_chunk_backed_slices.md`（权威）
+> 规格：`Docs/runtime_tech/03_chunk_backed_slices.md`（已退役）
 > 日期：2026-09-28 ｜ 施工：03 §13 四刀 ｜ 红线：FULL 逐位逐性能不变、盘 I/O 永不进 slice_lock
 > 本文件**每完成一刀必写**（不依赖会话记忆）；改一个文件记一条。
 
-## 状态总览（四刀全部完成）
+> ⛔ **本台账已作废（2026-11-13 复核）**：四刀成果于 2026-09-30 被 `89a239a`
+> 「位图模块回退到 chunk 之前（FULL-only）」整体回退（一次删除 4488 行，含
+> `test_bitmap_slice_chunk.cpp` 与 CMake 注册），源文件本体于 2026-10-17 随
+> `7df9455` 删除。**下文"✅ 全部完成"对当前代码恒假，仅存历史。**
 
-| 刀 | 内容 | 状态 | 证据 |
-|---|---|---|---|
-| ① | backing 开关 + cfg/io 契约 + FULL 分叉 + 换片状态机 | ✅ | 构建零错误零新警告；FULL 双测 ALL PASS / 25-0 |
-| ② | record 节点池 + 上线前 drain + 摘要降级 | ✅ | 同上（增量构建后重跑） |
-| ③ | mount 顺序扫描 + TTL 三态分派 | ✅ | 同上（增量构建后重跑） |
-| ④ | chunk 专项测试收口 | ✅ | `ravenfs_juv_bitmap_slice_chunk` **125 passed, 0 failed** |
+## 状态总览（四刀曾完成 → 已整体回退）
 
-最终验证（2026-09-28）：
+| 刀 | 内容 | 当时状态 | 证据 | 现行状态 |
+|---|---|---|---|---|
+| ① | backing 开关 + cfg/io 契约 + FULL 分叉 + 换片状态机 | ✅ | 构建零错误零新警告；FULL 双测 ALL PASS / 25-0 | ⛔ 已回退 |
+| ② | record 节点池 + 上线前 drain + 摘要降级 | ✅ | 同上（增量构建后重跑） | ⛔ 已回退 |
+| ③ | mount 顺序扫描 + TTL 三态分派 | ✅ | 同上（增量构建后重跑） | ⛔ 已回退 |
+| ④ | chunk 专项测试收口 | ✅ | `ravenfs_juv_bitmap_slice_chunk` **125 passed, 0 failed** | ⛔ 测试文件已删 |
+
+最终验证（2026-09-28，**以下命令已不可执行**——测试文件与源文件均已删除）：
 - `cmake --build build` → exit 0；`bitmap_slices.cpp` / `test_bitmap_slice_chunk.cpp`
   重编译**零警告**（既有警告仅 direct_file_ops.cpp / test_pwrite_phase1.cpp，基线即有）。
 - `./build/tests/ravenfs_juv_bitmap_slice` → `RESULT: ALL PASS`
@@ -91,7 +96,10 @@
    T11 影子对账里 occupy 成功数 0 → 修复后 521。
 3. **alloc 不置脏**（见上裁决）——预审阶段发现，T2/T11 事后锁死。
 
-## 改动文件（全部在写范围内）
+## 改动文件（全部在写范围内；**均已删除**）
+
+> `bitmap_slices.{hpp,cpp}`、`test_bitmap_slice_chunk.cpp` 于 2026-09-30 回退
+> / 2026-10-17 删除；下表仅存历史。
 
 | 文件 | 要点 |
 |---|---|
@@ -119,7 +127,7 @@
 | 装配契约/三段校验（§2/§7.4/裁决点1） | T10（8 小项：FULL/CHUNK raw 双向、缺 io、order 越界、读失败自清理、尾段校验/挖 0 拒挂/skip 放行、root 灯灭拒挂） |
 | 端到端不变量 | T11（3000 次随机 alloc/occupy/free/inode 混合 + 池深 8 → TTL 收尾后 **盘像 == 影子**，block+inode 双组 memcmp） |
 
-## 遗留（不在本任务写范围/后续任务）
+## 遗留（**全部作废**——随模块回退/删除而失去对象）
 
 1. **god 侧 TTL 接线**：`chunk_ttl_sync()` 已是公开接口，需 30s 定时器 + `bitmaps_load`
    改造（§9/§12）——`ravenfs_juvenile.cpp` 属禁改文件，归上帝类集成任务。

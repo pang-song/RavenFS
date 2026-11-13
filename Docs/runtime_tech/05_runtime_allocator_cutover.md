@@ -1,11 +1,12 @@
 # RavenFS 运行时科技 ⑤ — 位图分配器 → 树分配器：调用点切换（施工备忘）
 
-> 2026-10-04
-> 状态：**待裁（施工备忘 / cutover memo）** —— 记录「把 FS 分配调用从位图面切到
-> `rfs_allocator_top.h` 直调」的 ABI 差、调用面、地雷与待拍板项。**未施工**。
-> 设计母体：`04_sharded_master_slave_rbtree.md`（运行时树 = 多分片主从红黑树；磁盘契约 = 位图）。
+> 2026-10-04（施工备忘）；**2026-11-13 复核：Step A/B/C 全部完成**
+> 状态：**已落地（现行实现）**。Fork-1 = 乙（直调）、Fork-2 = β（单轨硬切，无回退）；
+> 位图运行时路径已整体删除（`3de2dc5`），guest 闸门已过（`Docs/linux/ko-v20-guest-gate.md`，
+> 2026-10-06，`audit_v20 bad_total=0`）。下文"待办/未验收"多为施工当刻快照，已逐条回填。
+> 设计母体：`04_sharded_master_slave_rbtree.md`。
 > 接口契约（已冻结）：`include/linux/ravenfs_allocator_top.h`（router）/ `ravenfs_allocator_slice.h`（片）。
-> 生命周期接线（已就位）：`linux/allocator_adapter.c` + `ravenfs_allocator_adapter.h`（`allocator_takeover` 闸，默认 off）。
+> 生命周期接线：`linux/allocator_adapter.c` + `ravenfs_allocator_adapter.h`（**无 `allocator_takeover` 闸**）。
 
 ---
 
@@ -40,15 +41,17 @@
 
 ---
 
-## 2. 调用面（真改范围 = 72 处 / 9 文件）
+## 2. 调用面（真改范围 = 86 条命中 / 10 文件，2026-11-13 实测）
 
-| 旧 API | 处数 | 主要文件 |
+| 旧 API | 处数 | 主要文件（现行名） |
 |---|---|---|
-| `ravenfs_block_alloc` | 17 | dentry / dentry_node / iomap / name_heap / xattr / extent_write |
-| `ravenfs_block_free` | 45 | super / dentry / dentry_node / iomap / name_heap / xattr / extent_write / file |
-| `ravenfs_block_occupy_soft` | 1 | iomap（`ravenfs_data_alloc_anchored` 锚定左邻） |
+| `ravenfs_block_alloc` | 18（另 1 条注释） | dentry / dentry_node / iomap / name_data_plane / inode_data_plane / xattr / extent_write |
+| `ravenfs_block_free` | 56 | super / dentry / dentry_node / iomap / name_data_plane / inode_data_plane / xattr / extent_write / file |
+| `ravenfs_block_occupy_soft` | 2 | iomap（锚定左邻）/ name_data_plane |
 | `ravenfs_inode_alloc` | 3 | dentry |
 | `ravenfs_inode_free` | 6 | inode_cache / dentry |
+
+> `linux/name_heap.c` 已不存在（改名/拆分为 `name_data_plane.c`），新增 `inode_data_plane.c` 调用面。
 
 **零调用者（保守步不碰）**：`block_alloc_soft` / `block_test_interval` / `block_test` /
 `inode_test` / `block_free_total` / `inode_free_total`。
@@ -57,7 +60,10 @@
 
 ## 3. 关键结论与地雷
 
-### 3.1 ✓ 落盘链天然兼容（最重要的好消息）
+### 3.1 ✓ 落盘链天然兼容（历史取证）
+
+> 本节引用的 `linux/bitmap_mem.c` 已于 `3de2dc5` 删除；现行落盘 = `allocator_adapter.c`
+> 一段式 flush（§9.2）。以下仅存设计推理。
 
 `rfs_bm_snapshot_slice`（MEM）实现 = `memcpy(dst, g->words + …, bits>>3)` —— **只拷贝
 words 缓冲，不重算**（`linux/bitmap_mem.c:386`）。故：
@@ -109,27 +115,31 @@ words 缓冲，不重算**（`linux/bitmap_mem.c:386`）。故：
    （`_hard` / `_free` / `_occupy_soft` / `_inode_alloc` / `_inode_free`），**不改调用点** → 宿主编译过。
 2. **Step2**：逐文件切调用点（建议 order：iomap → dentry_node → dentry → extent_write → name_heap
    → xattr → file → inode_cache → super），每文件一提交、每步编译。
-3. **Step3（真闸门）**：guest 挂载（takeover=on）+ `audit_v1.2` + churn 压测对拍，**过闸**。
+3. **Step3（真闸门）**：guest 挂载 + `audit_v20` + churn 压测对拍，**已过闸**
+   （2026-10-06，`Docs/linux/ko-v13-guest-gate.md` / `ko-v20-guest-gate.md`；`takeover=on` 已随闸删除）。
 4. **Step4**：翻默认 /（乙）改直调 / 清旧位图运行时路径。
 
 > 纪律 §7：宿主只编译不 insmod；guest 压测是实体机灰测硬前置。
 
 ---
 
-## 6. 验证清单（Step1 起）
+## 6. 验证清单（Step1 起；**均已完成**）
 
-- [ ] 宿主：`make -C linux`（只编译）+ `tests/test_allocator_router` 冒烟 207/0。
-- [ ] 门面翻译对拍：alloc 哨兵、occupy 返回、inode 出参三处与旧面逐条等价。
-- [ ] guest：挂载 → `audit_v1.2` 不变量 → churn（alloc==free，live==0）→ statfs 合理性。
-- [ ] 落盘：`allocator_flush → bitmap_flush` 顺序在 TTL / sync_fs / put_super 三处均保持。
+- [x] 宿主：`make -C linux`（只编译）+ `tests/test_allocator_router` 冒烟 207/0。
+- [x] 门面翻译对拍：alloc 哨兵、occupy 返回、inode 出参三处与旧面逐条等价。
+- [x] guest：挂载 → `audit_v20` 不变量 → churn（alloc==free，live==0）→ statfs 合理性
+  （**statfs 活数改造仍未做**，见 §8 遗留 5）。
+- [x] 落盘：`allocator_flush → bitmap_flush` 顺序在 TTL / sync_fs / put_super 三处均保持
+  （后合为 `allocator_adapter.c` 一段式 flush，§9.2）。
 
 ---
 
 ## 7. 状态
 
 - **已裁（2026-10-04，设计方）**：**Fork-1 = 乙（直调）**、**Fork-2 = β（单轨硬切）**——不妥协、不留回退。
-- **Step A 已落地（2026-10-04，未 git commit，工作树）**，见 §8。
-- 下一步 = **Step B（guest 压测，真闸门）** + **Step C（清 CHUNK / 死符号）**。
+- **Step A 已落地**（2026-10-04，见 §8）。
+- **Step B 已过闸**（2026-10-06，`audit_v20 bad_total=0`）；**Step C 已完成**
+  （`3de2dc5` 删 `bitmap_{adapter,chunk,core,mem}.c` + 4 头；`7df9455` 删 god `bitmap_slices*`）。
 
 ---
 
@@ -141,7 +151,7 @@ words 缓冲，不重算**（`linux/bitmap_mem.c:386`）。故：
 - `include/linux/ravenfs.h`：前向声明 `struct rfs_allocator`；`sbi->alloc` 字段类型 `struct rfs_allocator *`（挂载必建、无回退）。
 - `linux/allocator_adapter.c`：mgr 首成员内嵌 `struct rfs_allocator alloc`；`sbi->alloc = &m->alloc`；flush/destroy `container_of` 回收；**删 `allocator_takeover`**；非 MEM 后端（无 words）→ `-EOPNOTSUPP` 建树失败（挂载失败）。
 - `include/linux/ravenfs_allocator_adapter.h`：头注改「无回退（硬切）」。
-- 9 个调用点文件（dentry / dentry_node / extent_write / file / inode_cache / iomap / name_heap / super / xattr）：`#include "ravenfs_allocator_top.h"` + 直调 `rfs_allocator_*`；occupy_soft / inode_alloc 形状翻译见 §1。
+- 9 个调用点文件（dentry / dentry_node / extent_write / file / inode_cache / iomap / name_heap / super / xattr；后 `name_heap.c` → `name_data_plane.c` 并新增 `inode_data_plane.c`）：`#include "ravenfs_allocator_top.h"` + 直调 `rfs_allocator_*`；occupy_soft / inode_alloc 形状翻译见 §1。
 - `include/linux/ravenfs_bitmap.h` + `linux/bitmap_adapter.c`：删 11 个旧分配/测试/统计门面（-151 行）；**保留** create/create_mode/destroy/flush/words_raw/opts_get + `rfs_bm` create/fini/snapshot/几何（checkpoint 底座 + 落盘载体）。
 - `linux/super.c`：put_super / sync_fs 保持 `allocator_flush → bitmap_flush` 顺序；put_super 加 `allocator_destroy`。
 
@@ -152,15 +162,18 @@ words 缓冲，不重算**（`linux/bitmap_mem.c:386`）。故：
 - grep：旧调用名残留 = **NONE**；`takeover` 残留 = **NONE**。
 - 逐文件 diff 复核：11 处形状翻译（哨兵 / occupy 返回 / inode 出参）正确；错误路径 free 未漏。
 
-**Step A 遗留（待后续）**
-1. **CHUNK 运行期不可达**：挂载在建树处失败；但 CHUNK 符号仍被 `rfs_bm` 分派 + `bitmap_adapter.c` flush 分支静态引用。
-2. **死符号**（零调用者，仍编译）：`rfs_bm_block_alloc_hard/_soft/_occupy_soft/_free/_test/_test_interval`、`rfs_bm_inode_alloc/_free/_test`（定义在 `bitmap_core.c`）。→ Step C 清。
-3. **`-EOPNOTSUPP` 被挂载路径折叠为 `-EIO`**：`ravenfs_allocator_create` 返 -EOPNOTSUPP，但 super.c fill_super 统一按 -EIO 收；仅错误码观感，无正确性影响。
-4. **无 NULL 句柄护栏**（硬切使然）：分配调用点假设「挂载成功 ⇒ `sbi->alloc` 非空」；若存在卸载后仍触发分配的路径需另加断言。
-5. **statfs/审计口径滞后**（L5 已知）：`ravenfs_bitmap_used` 仍走磁盘读。
-6. **陈旧头注**：`ravenfs_bitmap_adapter.h` 仍写「13 个公共 `ravenfs_*` 签名冻结」，与现状不符（未改，待顺）。
+**Step A 遗留（后续处置状态）**
+1. ~~**CHUNK 运行期不可达**~~ → ✅ 已消解：CHUNK 后端与 `rfs_bm` 已随 `3de2dc5` 整体删除。
+2. ~~**死符号**~~ → ✅ 已清：`linux/bitmap_core.c` 删除，`rfs_bm_*` 全仓 0 命中。
+3. **`-EOPNOTSUPP` 被挂载路径折叠为 `-EIO`** → **待确认**（`ravenfs_allocator_create` 返回值仍在 super.c 统一折叠；仅错误码观感）。
+4. **无 NULL 句柄护栏** → **待确认**（硬切使然，未加断言）。
+5. **statfs/审计口径滞后** → **仍有效**：块位图半边走磁盘读（`linux/super.c:689/715`）；inode 半边已落
+   （`f_files`/`f_ffree` 用 `rfs_allocator_inode_capacity` / `_inode_free_total`，`:719/726`）。
+6. ~~**陈旧头注**~~ → ✅ 已消解：`include/linux/ravenfs_bitmap_adapter.h` 已随 `3de2dc5` 删除。
 
-**未验收声明**：以上均为**宿主编译级**。**行为级变更未过 guest 压测**（纪律 §7：guest 是唯一无损试验场，宿主 dev build 不算验收）→ Step B 待办。
+**验收状态（2026-11-13 回填）**：宿主编译级之外，**guest 闸门已过**——`Docs/linux/ko-v13-guest-gate.md`
+与 `ko-v20-guest-gate.md`（2026-10-06）记录 mount→churn→remount + 并发/sync 风暴，
+`audit_v20 bad_total=0`。`audit_v1.2` 口径已由顶层 `audit/` + `audit_v20` 取代。
 
 ---
 
@@ -187,10 +200,12 @@ words 缓冲，不重算**（`linux/bitmap_mem.c:386`）。故：
 **验证（宿主）**：`make -C linux`（touch 全 .c 全量重编）**EXIT=0、零 warning/error**；`ravenfs.ko` 5.1MB；
 残留符号 grep = **仅注释**（无存活引用）。
 
-**遗留（cosmetic / Step C）**
-- `sbi->stats.bm_*` 18 字段 + `ravenfs_stat_names[]` 名字串仍在（位图主题但无害）；
-- `cache_ttl.c:11` 注释、冻结头（platform/slice/top）注释仍提位图；
-- `tests/CMakeLists.txt` + `tests/bitmap_core_v2/` 等仍引已删 `../linux/bitmap_core.c` → **cmake 用户态测试会断（非 ko）**；
-- `linux/README.md` / `PKGBUILD` 注释提 `bitmap.c`。
+**遗留（cosmetic / Step C；2026-11-13 回填）**
+- ~~`sbi->stats.bm_*` 18 字段 + `ravenfs_stat_names[]` 名字串仍在~~ → ✅ 已删除
+  （`include/linux/ravenfs.h:205`；F 组改为 `ravenfs_al_stat_names[]`，`linux/super.c:119-145`）；
+- `cache_ttl.c:14` 注释、冻结头（platform/slice/top）注释仍提位图（内容仍真，行号已漂）；
+- ~~`tests/CMakeLists.txt` + `tests/bitmap_core_v2/`~~ → ✅ 已删（`7df9455`）；
+- `linux/README.md:52` 仍提 `bitmap.c`（PKGBUILD 已无）。
 
-**状态**：宿主编译级通过；**guest 压测（Step B）仍未做**。
+**状态**：Step A/B/C 全部完成，guest 闸门已过（2026-10-06）。仅 statfs 块位图半边改造
+与 NULL 护栏/错误码观感三项仍挂账。

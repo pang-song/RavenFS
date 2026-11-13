@@ -1,19 +1,27 @@
-# RavenFS v1.1 运行时科技 ③ — bitmap_slice 分片后端 chunk 化（懒加载）
+# RavenFS 运行时科技 ③ — bitmap_slice 分片后端 chunk 化（懒加载，已退役）
 
 > 2026-09-28
 > 主题：`bitmap_slice_t` 的**底层存储**从「全量常驻」改为可选 backing（FULL | CHUNK）；
 > CHUNK = 每片一个固定 chunk 缓冲 + chunk 控制器数组 + 懒加载 + 返还记录（record）。
-> **顶层 `bitmap_slices_mgr_t` 接口零变化；FULL 模式行为/性能逐位不变（A/B 基线红线）。**
+> **顶层 `bitmap_slices_mgr_t` 接口零变化；FULL 模式行为/性能逐位不变（A/B 基线红线）。**（均已退役）
 > 决策（用户裁 2026-09-28）：**以上帝类为改制锚点，先改 god、测完再移植 ko**；本文为两端共同规格。
-> 代码映射：`include/ravenfs/bitmap_slices.hpp`（cfg/backing 契约）＋
-> `juvenile_god/bitmap_slices.cpp`（改制层）＋ 02 文档（分片思想母文档，本文只写增量）。
+> 代码映射（**文件已删**）：`include/ravenfs/bitmap_slices.hpp`（cfg/backing 契约）＋
+> `juvenile_god/bitmap_slices.cpp`（改制层）＋ 02 文档（分片思想母文档，已删）。
 > A/B（用户裁）：`backing_mode` 与 `chunk_order` 均为**装配期自由选择**，两条路线必须能对测性能。
+
+> ⚠️ **已退役（2026-09-30 回退 / 2026-10-17 删除）**：CHUNK 改制已被
+> `89a239a`「位图模块回退到 chunk 之前（FULL-only）」，随后
+> `bitmap_slices.{hpp,cpp}` 与本文引用的 `02_bitmap_slices.md` 随 `7df9455` 删除。
+> **本文仅作历史规格归档，勿作实现依据**（文内 `02 §…` 交叉引用同样已失效）。
+> 现行分配器 = `04_sharded_master_slave_rbtree.md` + `linux/ravenfs_allocator_*.c`。
 
 ---
 
 ## 0. 动机（数字锚点）
 
-- nvme0n1 盘面实测：FS 块位图 **64MB**（512M 位 ≈ 2TB 盘）、inode 位图 **16MB**（134M 槽）→ 全量常驻 80MB。
+- nvme0n1 盘面实测：FS 块位图 **64MB**（512M 位 ≈ 2TB 盘）。**inode 位图 16MB
+  （134M 槽）属 v1.x**——v2.0 无 inode 位图（`Docs/disk_layout_v2.0.md` §3），
+  "全量常驻 80MB" 口径随之作废（现行块位图 2TB ≈ 58.22 MiB）。
 - 热度分布：分配推进集中在**每片 hint 邻域**（顺序局部性），冷区"站着茅坑不拉屎"——
   常驻 80MB 换来的有效工作集 ≈ 每片一个 chunk。
 - n=32 片 × 4MB/片；chunk=64K → 常驻 32×64K×2组 ≈ **4MB（40×↓）**；chunk=4K → ~256KB。
@@ -244,8 +252,9 @@ record drain（在发布前，slice_lock 内）：
   其余             → 跳过
 FULL 模式维持现全量行为（是否顺手加脏标 = 后置可选，不在本次范围）
 ```
-- 对比现状：`80MB/30s 全量 + 全片锁` → `只写脏/有待还的 chunk`，锁阻塞面降为零
-  （online 写盘期间仅同片换片等待，快路径分配不受扰）。
+- 对比现状（**2026-09-28 动机快照**）：`80MB/30s 全量 + 全片锁` → `只写脏/有待还的 chunk`，锁阻塞面降为零
+  （online 写盘期间仅同片换片等待，快路径分配不受扰）。现行 ko 已按脏写回（D-15），
+  "每 30s 全量回写 80MB" 作为现状描述已不成立。
 - crash 窗口与 M3.5 同构：写途中 dangling = 泄漏方向，feature 接受。
 
 ## 10. 不变量契约（编号给测试用）
@@ -277,8 +286,9 @@ FULL 模式维持现全量行为（是否顺手加脏标 = 后置可选，不在
   iomap_begin/dentry/extent 均已持有可睡锁 ✓）。
 - record 池 → `kmem_cache` 预建；`chunk_io` → `sb_bread`（`disk_block_rel` → FS block 号）。
 - god try 换片 ↔ ko 阻塞：**两边各自保持现纪律**（2026-09-28 用户裁，勿"顺手统一"）。
-- TTL 分派对应重写 `rfs_bm_group_sync`（现为无脏标全量）；mount 扫描对应
-  `rfs_bm_group_load` 改造（不再全量 memcpy 进 vzalloc）。
+- TTL 分派对应重写 `rfs_bm_group_sync`（**符号已退役**：`rfs_bm_*` 全仓 0 命中，
+  `linux/bitmap_core.c` / `bitmap_mem.c` 已于 `3de2dc5` 删除）；mount 扫描对应
+  `rfs_bm_group_load` 改造（同上，仅存历史）。
 - `mapping_set_folio_order_range` 等页缓存话题与本改制正交（不同层）。
 
 ## 13. 实施拆刀（施工顺序，每刀过测再进下一刀）

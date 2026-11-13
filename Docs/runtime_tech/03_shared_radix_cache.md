@@ -1,18 +1,21 @@
-# RavenFS v1.1 运行时科技 ③ — 双缓存器共用的多分片静态基数树 + 动态位域切分
+# RavenFS 运行时科技 ③ — mdata 片缓存的多分片静态基数树 + 动态位域切分
 
-> 2026-08-30
-> 主题：inode / mdata_piece 双缓存器在 self_reliat（自力更生）模式下共用的两套轮子——
+> 2026-08-30（正文）；**2026-11-13 对齐 v2.0**
+> 主题：**mdata_piece 缓存**在 self_reliat（自力更生）模式下用的两套轮子——
 > ① 动态位域切分（cut_high / decode / statey 策略表）② 多分片静态基数树
 > （slice_radix_tree）；行生命周期 ctrl_word 单原子字状态机；读锁不跨会话纪律。
-> 代码映射：`juvenile_god/inode_cache.cpp`（inode 版，RADIX 档 [19,52]）＋
-> `juvenile_god/mdata_piece_cache.cpp`（mdata 版，RADIX 档 (13,52]）＋
-> 声明在 `include/ravenfs/inode_cache_radix.hpp` / `mdata_piece_caches.hpp`。
+> **v2.0 变更：inode 自管缓存整体退役**（`inode_cache_radix.hpp:12`），inode 访问
+> 并入 mdata 8K 片缓存；本文 inode 侧内容仅存历史对照。
+> 代码映射：`juvenile_god/mdata_piece_cache.cpp`（mdata 版，RADIX 档 (13,52]）＋
+> 声明在 `include/ravenfs/mdata_piece_caches.hpp`
+> （`juvenile_god/inode_cache.cpp` 现仅剩 `cut_high/decode` 轮子 + InodeSession 薄壳）。
 
 ---
 
 ## 0. 要解决的问题
 
-self_reliat 缓存要面对超大容量：inode 数可达 2^19~2^52，mdata 负载数 2^14~2^52。
+self_reliat 缓存要面对超大容量：mdata 负载数 2^14~2^52（v1.x 的按 inum 索引
+2^19~2^52 已随 inode 缓存退役）。
 全量建控制器数组（CTRL_ARRAY）内存爆炸；普通哈希表要么动态扩容（并发复杂），
 要么固定桶数（容量上限和内存浪费不可兼得）。
 
@@ -53,11 +56,13 @@ raw 左对齐 → 逐层 cut_high → 剩余低位 = 行内索引（row_bits = b
 每档 bits_len 固化一层 level_bits 数组（Sparrow 亲笔调过的平衡点）：
 
 ```
-inode 版:  statey_19={8,7} 2层 ... statey_26={7,9,6} 3层 ...
+inode 版（v1.x，已删）: statey_19={8,7} 2层 ... statey_26={7,9,6} 3层 ...
            statey_34={7,9,9,5} 4层 ... statey_45={7,9,9,9,7} 5层 ... statey_52={9,10,11,11,7}
 mdata 版:  mdp_statey_14={7,7} ... mdp_statey_21={8,6,7} 3层 ...
            mdp_statey_44={8,7,7,7,7,8} 6层 ... mdp_statey_52={10,8,8,8,9,9}
 ```
+
+（现行仅 `mdp_statey_14..52` 存活，`juvenile_god/mdata_piece_cache.cpp:48` 起。）
 
 **为什么分层不固定**：层数 ↔ 表宽互为代价。层数多 → 每层表窄 → 内存稀疏省，
 但寻址深；层数少 → 表宽大 → 内存涨。策略表按容量档位调好"哪一层多宽"，
@@ -74,7 +79,7 @@ slices_ = 每片 placement new 一棵 slice_radix_tree（ctor 即建根表）
 寻址: chunks[0] 选片 → 片内树逐层 → 叶表 ctrl_t → 行内索引
 ```
 
-与位图分片（文档 ②）同哲学：**片与片零共享，锁粒度 = 片**。但切法不同——
+与已退役的位图分片（文档 ②，已删）同哲学：**片与片零共享，锁粒度 = 片**。但切法不同——
 位图是地址区间线性切，缓存是位域高位切（索引哈希式分布）→ 同一 inode 号的
 并发访问自然散列到不同片，热点天然打散。
 
@@ -86,7 +91,7 @@ slices_ = 每片 placement new 一棵 slice_radix_tree（ctor 即建根表）
 tree_levels_ = plan.total_levels − 1        // level_bits[0] 是 mgr 层，不进树
 
 中间层表 = 指针槽数组（8B/槽，nullptr = 未建）
-叶子层表 = Inode_cache_ctrl_t 数组（槽即控制器实体）
+叶子层表 = mdata_piece_ctrl_t 数组（槽即控制器实体；v1.x 名 Inode_cache_ctrl_t 已删）
 表类型由层深决定（无运行时标记）
 
 根表 ctor 建好（tree_levels_==1 → 根即叶表，19~25 档全属此类）
@@ -171,14 +176,17 @@ CTRL_ARRAY 档（bits≤13，小盘、控制器全量常驻、无片锁）不下
   → 屏障职责从读锁移交 accessor；嵌套建链不再自死锁
 ```
 
-**这是双缓存共用的同一条纪律**：inode 版先踩（inode_cache.cpp），mdata 版
+**这是双缓存时代共用的同一条纪律**（v1.x 双缓存；现仅 mdata 存活）：inode 版先踩
+（inode_cache.cpp），mdata 版
 实装时同款 bug 复现后对齐修复（2026-08-30 提交"读锁不跨会话"）。
 
 ---
 
-## 6. 双缓存共用同一轮子的差异点
+## 6. 缓存轮子差异点（v2.0：仅 mdata 列存活）
 
-| | inode 版 | mdata 版 |
+> 下表 **inode 列已无对应代码**（类型/策略表全部删除），仅存历史对照。
+
+| | inode 版（已删） | mdata 版（现行） |
 |---|---|---|
 | 索引 | inum | piece_idx |
 | RADIX 档 | [19,52]（≤18 走 FULL_RAM/CTRL_ARRAY） | (13,52]（≤13 走 CTRL_ARRAY） |
@@ -202,8 +210,8 @@ A 路线（行 = 1 负载）控制器与缓存行一一对应，锁粒度最小�
 3. **读锁不跨会话**：get 内建链窗口持锁，返回即释；页生命周期由 accessor 管
 4. **状态机原子打包**：占坑/接管互斥在同一 CAS 上，无 TOCTOU 窗口
 5. **I/O 不持锁**：io_ing 加载阶段无锁（他人 cpu_relax 忙等），锁内只有内存操作
-6. **行 I/O 恒 = 有效数据**：inode 末行收窄不越出 array（不碰 bitmap 首块）；
-   mdata 负载完整（blkidx_valid 前置阻断）
+6. **行 I/O 恒 = 有效数据**：mdata 负载完整（`blkidx_valid` 前置阻断）；v1.x 的
+   inode 末行收窄机制已随 inode 缓存删除
 7. **OOM 原子回退**：加载失败回 idle（不残留 io_ing 卡死），上层收 nullptr
 8. **淘汰线程纪律**：宿主须先停 reap 再析构（dtor 与 reap 不并发）
 9. **两缓存策略表独立命名**（statey_XX vs mdp_statey_XX），跨 TU 链接防重定义
@@ -214,12 +222,12 @@ A 路线（行 = 1 负载）控制器与缓存行一一对应，锁粒度最小�
 
 | 接地层 | host（现状） | SparrowOS kmod | Linux ko |
 |--------|-------------|----------------|----------|
-| 分配器 | host_alloc/mdp_alloc（aligned_alloc 4K/8K） | 内核分配器 | **不进 Linux 端**（缓存全用内核轮子） |
+| 分配器 | host_alloc/mdp_alloc（aligned_alloc 4K/8K） | 内核分配器 | **已移植**：kmalloc/kvzalloc（`linux/mdata_cache_*.c`） |
 | 树锁 | std::shared_mutex | 内核 rwsem | — |
 | TTL 时间戳 | rdtsc_timestamp（Invariant TSC） | arch 计数器 | — |
 | 淘汰 | 专用线程 reap_expired | 同（或内核 shrinker） | — |
 
 **定位重申**：这套 self_reliat 轮子是 SparrowOS 的嫁妆（无内核页缓存的端
-才需要自力更生缓存）；Linux 端缓存层由 VFS/页缓存接管（文档 ① §8），
-但这套**位域切分 + 静态基数树 + ctrl_word 状态机**的设计思路在 Linux 端
-仍有价值——如果你将来做自己的元数据缓冲，直接照抄这个骨架。
+才需要自力更生缓存）。**Linux 端已实装同款自管缓存**——`include/linux/ravenfs_mdata_cache_core.h`
+（god `mdata_piece_cache.cpp` self_reliat 后端的 C 逐接口翻译）+ `linux/cache_ttl.c`
+（TTL/按脏写回/强淘汰），并非纯 VFS offload。

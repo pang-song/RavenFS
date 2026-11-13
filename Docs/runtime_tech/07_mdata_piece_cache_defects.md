@@ -1,6 +1,9 @@
 # mdata_piece_caches_mgr 未修复缺陷（白盒并发 + 功能审计）
 
 > 对象：`include/ravenfs/mdata_piece_caches.hpp` + `juvenile_god/mdata_piece_cache.cpp`
+> **另有未接线副本**：`mdata_piece_caches_v2.hpp` + `mdata_piece_cache_v2.cpp`
+> （2026-10-17 `0489cd7` 引入，**未进 CMake**，`juvenile_god/CMakeLists.txt` 无它；
+> 内含同款 H2 脏分支）。**待确认**：v2 副本是计划启用还是废弃件——本篇缺陷是否同样适用待定。
 > （god 用户态 8K 元数据负载片缓存；两档 `MDP_MODE_CTRL_ARRAY`(bits≤13) / `MDP_MODE_RADIX_SHARD`(bits>13)）
 > 来源：2026-10-17 两支测试团队（① 功能/冒烟 + 新功能覆盖，② 白盒并发审计 + sanitizer 压测）。
 > 本篇只记**尚未修复**的缺陷；已修项见文末 §附录。

@@ -1,37 +1,40 @@
 # RavenFS 运行时科技 ⑥ — 新原语的落地面：free_intervals / soft_alloc 及原语缺口
 
-> 2026-10-04 · 状态：**待裁（分析）** · 上游：05_runtime_allocator_cutover.md（硬切已落，宿主编译过、guest 未验）
-> 证据口径：**本仓源码实测**（grep 计数 + 逐函数读体），非推断。
+> 2026-10-04 · 状态：**已落地（P1 已实施；P0-2 已消解；P0-1 半边待做）**
+> 上游：`05_runtime_allocator_cutover.md`（硬切已落，guest 闸门 2026-10-06 已过）
+> 证据口径：**本仓源码实测**（grep 计数 + 逐函数读体），非推断；计数为 2026-10-04 快照，
+> 现行值见 §0 注记。
+> P1 施工记录见 §6.2；§1.1 描述的是 **P1 之前**的历史形态。
 
-## 0. 原语接线现状（全仓 grep 实测）
+## 0. 原语接线现状（2026-10-04 快照；2026-11-13 复核注记）
 
 | 原语 | 外部调用数 | 现状 |
 |---|---|---|
-| block_alloc_hard | 17 | 主力（数据 + 节点 + 名字堆 + xattr） |
-| block_free | 45 | 主力（逐段释放） |
+| block_alloc_hard | 17 → **18** | 主力（数据 + 节点 + 名字数据面 + xattr） |
+| block_free | 45 → **56** | 主力（逐段释放） |
 | inode_alloc / inode_free | 3 / 6 | 主力 |
-| block_occupy_soft | 1 | iomap 锚定左邻（D-5c） |
+| block_occupy_soft | 1 → **2** | iomap 锚定左邻（D-5c）+ name_data_plane |
 | dump_slice | 内部 | checkpoint（allocator_adapter） |
-| *_free_total | 2 | **仅 create 的 pr_info 日志** |
-| **block_intervals_free** | **0** | 未接 |
-| **block_alloc_soft** | **0** | 未接 |
+| *_free_total | 2 | **inode 半边已接 statfs**（`linux/super.c:726`）；块半边仍无 |
+| **block_intervals_free** | **0 → 1** | **已接**（`linux/file.c:478`，P1 落地） |
+| **block_alloc_soft** | **0** | 未接（设计方已裁"暂不用"） |
 | **block_test / inode_test** | **0** | 未接 |
 
-> 附带发现：sbi->stats.bm_*（18 个计数器）**发射点已归零**（bm_stat_emit 随位图模块删除）
-> → debugfs 这 18 行**恒 0 = 静默坏**。见 §3 P0-2。
+> 附带发现（已消解）：`sbi->stats.bm_*` 18 字段已整体删除（`include/linux/ravenfs.h:205`），
+> 不再存在"debugfs 恒 0 的 18 行"。见 §3 P0-2。
 
 ---
 
 ## 1. 假设一：block_intervals_free 用于文件删除「迭代返还」
 
-### 1.1 真实调用面（取证）
+### 1.1 真实调用面（取证）（**P1 前的历史形态**）
 
-删除路径已有一套自带收集的 rfs_freelist（file.c）：
+删除路径当时有一套自带收集的 rfs_freelist（file.c；P1 已整体换成 `rfs_run_list` + 原语）：
 
-- rfs_fl_add（file.c:310）——**线性扫一遍已有区间做首尾合并 + 相邻桥接**，每段 kmalloc 一个节点；
-- 调用点：rfs_release_tree_rec（file.c:403，extent 叶物理段）、rfs_punch_hole（file.c:574，切割段）；
-- 释放点：rfs_fl_free（file.c:369）——逐段 (void) rfs_allocator_block_free(...)；
-- **树节点块**（2 块）在递归尾部边走边单段 free（file.c:408），未进链。
+- `rfs_fl_add`（现 `linux/file.c:460`，P1 前为线性合并）——**线性扫一遍已有区间做首尾合并 + 相邻桥接**，每段 kmalloc 一个节点；
+- 调用点：`rfs_release_tree_rec`（`file.c:496`，extent 叶物理段）、`rfs_punch_hole`（`file.c:831`，切割段）；
+- 释放点：`rfs_fl_free`（`file.c:471`）——现改为单次 `rfs_allocator_block_intervals_free`（`:478`）；
+- **树节点块**（2 块）在递归尾部边走边单段 free（`file.c` 内），未进链。
 
 ### 1.2 换 block_intervals_free 的收益（诚实量化）
 
@@ -54,7 +57,7 @@
 ### 1.4 建议（P1）
 
 rfs_freelist → rfs_run_list + 末尾单次 block_intervals_free；同时删 rfs_fl_add 合并（raw 喂）；
-树节点块并入同链。验收：audit_v1.2 不变量 + 删除 churn（alloc==free、live==0）+ 删除微基准
+树节点块并入同链。验收：`audit_v20` 不变量 + 删除 churn（alloc==free、live==0）+ 删除微基准
 （若持平，如实报「结构收益」）。
 
 ---
@@ -64,7 +67,7 @@ rfs_freelist → rfs_run_list + 末尾单次 block_intervals_free；同时删 rf
 ### 2.1 原语语义（读实现取证）
 
 - **hard**：环扫全片找**单片内一段**连续对齐 → 失败 = 全片无一段 ≥ cnt。
-- **soft**（slice.c:499）：
+- **soft**（`linux/ravenfs_allocator_slice.c:536` `rfs_slice_soft_alloc`）：
   - **碎片优先**：尺寸树最小者起逐段消费，**大块尾巴留给 alloc_hard**；
   - 整段优先 + 贴尾对齐；**片内 push_front、跨片后插 → 输出链无 base 序**；
   - 顶层 **all-or-nothing**：凑不齐即回滚返回 -ENOSPC，**不留半拉**。
@@ -72,8 +75,9 @@ rfs_freelist → rfs_run_list + 末尾单次 block_intervals_free；同时删 rf
 
 ### 2.2 唯一结构上直接成立的落点：inline→extent 整域迁移
 
-取证 iomap.c:245 rfs_write_migrate_inline（pos_blk==0）：hard(end_blk) 失败 →
-**直接 -ENOSPC**（iomap.c:248，有空间也失败）。消费方是**区段树**
+取证 `linux/iomap.c:254` `ravenfs_write_migrate_inline`（pos_blk==0；`rfs_` → `ravenfs_`
+前缀迁移）：先走 D-6a direct 尝试（`:266`），hard(end_blk) 失败 →
+**直接 -ENOSPC**（`:279-282`，有空间也失败）。消费方是**区段树**
 （ravenfs_extent_insert 天然多 extent，随后 RFS_INO1_SET_DIRECT(*r, 0)）→ 降级合法：
 
     ① hard(end_blk)        → 单 extent（最优）
@@ -111,11 +115,14 @@ rfs_freelist → rfs_run_list + 末尾单次 block_intervals_free；同时删 rf
 
 ## 3. 顺手的高价值点（比两假设更划算）
 
-- **P0-1 statfs 换活数**：现在每次 statfs() 都 sb_bread 扫**整个位图区**
-  （ravenfs_bitmap_used，super.c:561；1TiB = 2^28 块 ÷ 32768 → **8192 次块读**），且读的是 **checkpoint 旧值**。
-  换 rfs_allocator_block_free_total / _inode_free_total = O(片数) 内存求和 + **活数**。
-  **本轮最划算的一刀。**
-- **P0-2 bm_* 计数器已死**：18 个零发射点 → debugfs 恒 0。二选一：调用点补打点，或删 F 组。
+- **P0-1 statfs 换活数**：当时每次 statfs() 都 sb_bread 扫**整个位图区**
+  （`ravenfs_bitmap_used` 定义 `linux/super.c:689`，调用在 `ravenfs_statfs` `:708`/`:715`；
+  1TiB = 2^28 块 ÷ 32768 → **8192 次块读**），且读的是 **checkpoint 旧值**。
+  换 `rfs_allocator_block_free_total` / `_inode_free_total` = O(片数) 内存求和 + **活数**。
+  **现状：inode 半边已落**（`f_files`/`f_ffree` 用 `_inode_capacity` / `_inode_free_total`，
+  `:719/726`）；**块位图半边仍未切**（仍读盘）。**本轮最划算的一刀**。
+- **P0-2 bm_* 计数器已死**：✅ 已处置——18 字段整体删除（`include/linux/ravenfs.h:205`），
+  非"补打点"；出口改为 procfs `/proc/fs/ravenfs/<s_id>/stats` + debugfs 内部探针。
 - **block_test / inode_test 零调用**：可作**护栏断言**（释放前校验「确为已分配」）或挂 audit，防双 free 静默。
 
 ---
@@ -124,8 +131,8 @@ rfs_freelist → rfs_run_list + 末尾单次 block_intervals_free；同时删 rf
 
 | # | 内容 | 规模 | 验收 |
 |---|---|---|---|
-| P0-1 | statfs 换 *_free_total 活数 | 极小 | df 数值对 + 无盘读 |
-| P0-2 | bm_* 计数器处置 | 小 | debugfs 非恒 0 / 删净 |
+| P0-1 | statfs 换 *_free_total 活数 | 极小 | df 数值对 + 无盘读（**inode 半边已完成，块半边待做**） |
+| P0-2 | bm_* 计数器处置 | 小 | ✅ 已整体删除（`ravenfs.h:205`） |
 | P1 | freelist → run_list + intervals_free（含 F1/F2） | 中 | 删除 churn + audit + 微基准 |
 | P2 | inline→extent 迁移 soft 降级（排序 + iomap 裁剪） | 中 | 写读回 + fsx |
 | G1/G2/G3 | 原语补缺口 | 拍板后立项 | 各自单测 + 压测 |
@@ -152,7 +159,7 @@ rfs_freelist → rfs_run_list + 末尾单次 block_intervals_free；同时删 rf
 | **G2 尺寸降级原语** | **故意不做** | 属上层业务，且调用点很少 |
 | **soft_alloc** | **暂不用** | §2 各落点暂不立项 |
 | **P0-1 statfs** | 框定更正 | 磁盘位图在新模型下是**写回物、不是读源**；statfs 读盘违背「内存权威」→ 模型一致性必须修，**不算性能战果** |
-| **P0-2 bm_* 计数器** | **挂起** | 遗老计数器等 guest 测试成功后再议 |
+| **P0-2 bm_* 计数器** | **已先行处置（删除）** | 原裁"挂起"；后随位图模块退役整体删除（`include/linux/ravenfs.h:205`） |
 
 ### 6.2 施工：P1 = free_intervals 落地（已实施，宿主编译过）
 
@@ -178,9 +185,11 @@ rfs_freelist → rfs_run_list + 末尾单次 block_intervals_free；同时删 rf
 - 陈旧符号 `rfs_freelist` / `rfs_frerange` 全仓 grep = **NONE**。
 - userspace：`test_allocator_router` **207 PASS / 0**（allocs=98 frees=98 live=0）、
   `test_allocator_slice` **98 PASS / 0**。
-- **未做（待 guest，纪律 §7）**：删除路径实测 + `audit_v1.2` 不变量对拍 + 删除微基准
-  （若性能持平，如实记为「结构收益」）。
+- **未做（**2026-11-13 回填：guest 闸门已过**，`Docs/linux/ko-v20-guest-gate.md` 2026-10-06，
+  `audit_v20 bad_total=0`）**：删除路径实测 + `audit_v20` 不变量对拍 + 删除微基准
+  （若性能持平，如实记为「结构收益」；微基准仍无记录）。
 
-### 6.4 后续（按 §4 顺序，未裁不动）
+### 6.4 后续（2026-11-13 状态）
 
-P0-1（statfs 数据源切内存权威，非优化是修复）→ guest 通过后 P0-2 → P2（soft 迁移降级，等 soft 复活）。
+P0-1（statfs 数据源切内存权威，非优化是修复）：**inode 半边已完成，块位图半边待做**
+→ P0-2 **已先行完成**（删除方式）→ P2（soft 迁移降级，等 soft 复活；设计方已裁"暂不用"）。
