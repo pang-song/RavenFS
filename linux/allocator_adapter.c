@@ -485,11 +485,78 @@ done:
 
 /* ═══════════════════ inode 数据面：维护 / 落盘（⇄ all_sycn ①）═══════════════════════ */
 
+/* ── 计数→拷贝的单快照帮助器 ──────────────────────────────────────────
+ * 缺陷（inode plane dump TOCTOU）：旧实现先 *_count() 取容量、再 dump()：
+ * 两次取锁之间并发 inode_free / grow 会改变条目数 → dump 因 cap<cnt 返回
+ * -ENOSPC → 适配层把任何非 0 翻成 -EIO → 整轮 flush 在写 mdata/位图/SB 前中止。
+ * 修法：dump 在**同一把读锁内**报告实时条目数（*need）；容量不足时按 need
+ * 扩容重试。每次 -ENOSPC 的 need 严格大于上次 cap（条目数有上界）→ 必然收敛；
+ * 成功返回的缓冲区就是锁内快照，不存在“计数与拷贝跨锁”的窗口。
+ * 仅本层持有临时缓冲：rfs_inode_plane 仍平台中立、零分配（用户态单测同源）。 */
+static int rfs_inode_plane_snapshot_extents(struct rfs_inode_plane *p,
+					    struct rfs_inode_extent **out,
+					    u64 *out_n)
+{
+	struct rfs_inode_extent *buf;
+	u64 cap = rfs_inode_plane_extent_count(p);
+	int rc;
+
+	*out = NULL;
+	*out_n = 0;
+	for (;;) {
+		u64 need = 0;
+
+		buf = cap ? kmalloc_array(cap, sizeof(*buf), GFP_KERNEL) : NULL;
+		if (cap && !buf)
+			return -ENOMEM;
+		rc = rfs_inode_plane_dump_extents(p, buf, cap, &need);
+		if (!rc) {
+			*out = buf;
+			*out_n = need;
+			return 0;
+		}
+		kfree(buf);
+		if (rc != -ENOSPC || need <= cap)
+			return rc;	/* 非容量错误 / need 不自洽：原样上报 */
+		cap = need;		/* 严格增大 → 循环收敛 */
+	}
+}
+
+static int rfs_inode_plane_snapshot_fr(struct rfs_inode_plane *p,
+				       struct inode_dataplane_coordinate_free_range_t **out,
+				       u64 *out_n)
+{
+	struct inode_dataplane_coordinate_free_range_t *buf;
+	u64 cap = rfs_inode_plane_fr_count(p);
+	int rc;
+
+	*out = NULL;
+	*out_n = 0;
+	for (;;) {
+		u64 need = 0;
+
+		buf = cap ? kmalloc_array(cap, sizeof(*buf), GFP_KERNEL) : NULL;
+		if (cap && !buf)
+			return -ENOMEM;
+		rc = rfs_inode_plane_dump_fr(p, buf, cap, &need);
+		if (!rc) {
+			*out = buf;
+			*out_n = need;
+			return 0;
+		}
+		kfree(buf);
+		if (rc != -ENOSPC || need <= cap)
+			return rc;
+		cap = need;
+	}
+}
+
 static int ravenfs_inode_plane_sync(struct super_block *sb)
 {
 	struct ravenfs_sb_info *sbi = sb->s_fs_info;
 	struct rfs_allocator *a = sbi->alloc;
 	struct rfs_inode_plane *p;
+	struct rfs_inode_extent *ea = NULL;
 	u64 en, pieces, old_ctl, old_ptr, i;
 	bool old_is_tree;
 	int rc = 0;
@@ -499,23 +566,17 @@ static int ravenfs_inode_plane_sync(struct super_block *sb)
 	p = &a->ino_plane;
 
 	/* ── ①a 翻译面 extent：单连续段 → direct；否则整棵映射 B+tree bulk build ── */
-	en = rfs_inode_plane_extent_count(p);
 	pieces = rfs_inode_plane_pieces(p);
+	rc = rfs_inode_plane_snapshot_extents(p, &ea, &en);
+	if (rc)
+		return rc;
 	old_ctl = sbi->inode_data_ctl;
 	old_ptr = RFS_IDP_CTL_PTR(old_ctl);
 	old_is_tree = (old_ptr != RFS_IDP_CTL_PTR_INVALID) &&
 		      !RFS_IDP_CTL_IS_DIRECT(old_ctl);
 	if (en) {
-		struct rfs_inode_extent *ea =
-			kmalloc((size_t)en * sizeof(*ea), GFP_KERNEL);
 		bool direct_single;
 
-		if (!ea)
-			return -ENOMEM;
-		if (rfs_inode_plane_dump_extents(p, ea, en)) {
-			kfree(ea);
-			return -EIO;
-		}
 		direct_single = (en == 1 && ea[0].lblk == 0 &&
 				 ea[0].length == pieces * 2ULL);
 		if (direct_single) {
@@ -566,7 +627,7 @@ static int ravenfs_inode_plane_sync(struct super_block *sb)
 	 * （-ENOSPC/-ENOMEM/-EIO）时已把旧 fr 释放，而 sbi->inode_data_fr_ctl 仍指旧
 	 * → on-disk SB 指向已释放块。新顺序保证任何早退路径旧 fr 仍然完好。 */
 	{
-		u64 fn = rfs_inode_plane_fr_count(p);
+		u64 fn = 0;
 		struct inode_dataplane_coordinate_free_range_t *fa = NULL;
 		u64 bytes, blks, new_fr, b;
 		u64 ofr = RFS_IDP_FR_CTL_PTR(sbi->inode_data_fr_ctl);
@@ -578,15 +639,10 @@ static int ravenfs_inode_plane_sync(struct super_block *sb)
 		if (ofr != RFS_IDP_FR_CTL_PTR_INVALID)
 			obl = DIV_ROUND_UP_ULL(sizeof(*h) + ofn * sizeof(*fa),
 					       RAVENFS_BLOCK_SIZE);
-		if (fn) {
-			fa = kmalloc((size_t)fn * sizeof(*fa), GFP_KERNEL);
-			if (!fa)
-				return -ENOMEM;
-			if (rfs_inode_plane_dump_fr(p, fa, fn)) {
-				kfree(fa);
-				return -EIO;
-			}
-		}
+		/* 同 ①a：锁内快照 + 容量不足按实时条目数扩容重试 */
+		rc = rfs_inode_plane_snapshot_fr(p, &fa, &fn);
+		if (rc)
+			return rc;
 		bytes = sizeof(*h) + fn * sizeof(*fa);
 		blks = DIV_ROUND_UP_ULL(bytes, RAVENFS_BLOCK_SIZE);
 		new_fr = rfs_allocator_block_alloc_hard(a, blks, 0);
@@ -758,17 +814,13 @@ int ravenfs_inode_plane_compact(struct super_block *sb)
 		return 0;			/* 已 direct / 空态：幂等 no-op */
 
 	pieces = rfs_inode_plane_pieces(p);
-	en = rfs_inode_plane_extent_count(p);
-	if (pieces == 0 || en == 0)
-		return 0;
-
-	/* 翻译面快照（旧映射）。提交前不改内存面 → 早退路径可无损回退。 */
-	ea = kmalloc((size_t)en * sizeof(*ea), GFP_KERNEL);
-	if (!ea)
-		return -ENOMEM;
-	if (rfs_inode_plane_dump_extents(p, ea, en)) {
+	/* 锁内快照 + 扩容重试（同 flush 路径，防 dump TOCTOU） */
+	rc = rfs_inode_plane_snapshot_extents(p, &ea, &en);
+	if (rc)
+		return rc;
+	if (pieces == 0 || en == 0) {
 		kfree(ea);
-		return -EIO;
+		return 0;
 	}
 
 	/* 内存翻译面已单连续段（tree 仅为历史盘面）→ 无需搬迁数据，直接提交。 */

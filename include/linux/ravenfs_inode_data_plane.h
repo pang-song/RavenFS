@@ -113,14 +113,17 @@ bool	rfs_inode_plane_test(struct rfs_inode_plane *p, u64 inum);
 u64	rfs_inode_plane_free_total(struct rfs_inode_plane *p);	/* 空闲 inode 数 */
 u64	rfs_inode_plane_pieces(struct rfs_inode_plane *p);
 u64	rfs_inode_plane_extent_count(struct rfs_inode_plane *p);
-/* 翻译面全量（逻辑序）拷入 out（cap 不足 → -ENOSPC）。返回 0 / 负 errno。 */
+/* 翻译面全量（逻辑序）拷入 out（cap 不足 → -ENOSPC 且 *out_need = 锁内条目数）。
+ * 成功时 *out_need = 实际拷贝条目数；out 仅在 cap==0 时允许为 NULL（纯探测）。
+ * ⚠ 绝不把「先 count 再 dump」的返回值当稳定快照：两次取锁之间集合可增长。 */
 int	rfs_inode_plane_dump_extents(struct rfs_inode_plane *p,
-				     struct rfs_inode_extent *out, u64 cap);
+				     struct rfs_inode_extent *out, u64 cap,
+				     u64 *out_need);
 u64	rfs_inode_plane_fr_count(struct rfs_inode_plane *p);
-/* 空闲面全量（base 序）拷入 out（cap 不足 → -ENOSPC）。 */
+/* 空闲面全量（base 序）拷入 out；cap 语义 / *out_need 同 dump_extents。 */
 int	rfs_inode_plane_dump_fr(struct rfs_inode_plane *p,
 				struct inode_dataplane_coordinate_free_range_t *out,
-				u64 cap);
+				u64 cap, u64 *out_need);
 
 /* 挂载期压实提交：把翻译面整体替换为单连续 direct 段 [0, pieces*2) → phys_base。
  * 逻辑空间/片数/fr 均不变（fr 坐标 = inode，与物理搬迁无关）。翻译写锁内一次性替换

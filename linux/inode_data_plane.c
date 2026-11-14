@@ -494,18 +494,27 @@ u64 rfs_inode_plane_extent_count(struct rfs_inode_plane *p)
 }
 
 int rfs_inode_plane_dump_extents(struct rfs_inode_plane *p,
-				 struct rfs_inode_extent *out, u64 cap)
+				 struct rfs_inode_extent *out, u64 cap,
+				 u64 *out_need)
 {
 	int rc = 0;
 
-	if (!p || !p->active || !out)
+	if (out_need)
+		*out_need = 0;
+	if (!p || !p->active)
+		return -EINVAL;
+	if (cap && !out)
 		return -EINVAL;
 	RFS_AL_STAT1(p->owner->stat, AL_IDP_TREE_DUMP);
 	RFS_RWSEM_DOWN_READ(&p->extent_lock);
-	if (cap < p->ext_n)
-		rc = -ENOSPC;
-	else
-		memcpy(out, p->ext, (size_t)p->ext_n * sizeof(*out));
+	if (out_need)
+		*out_need = p->ext_n;
+	if (cap < p->ext_n) {
+		rc = -ENOSPC;		/* 条目数在两次取锁之间增长：给 need 让上层扩容 */
+	} else {
+		if (p->ext_n)
+			memcpy(out, p->ext, (size_t)p->ext_n * sizeof(*out));
+	}
 	RFS_RWSEM_UP_READ(&p->extent_lock);
 	return rc;
 }
@@ -529,19 +538,25 @@ u64 rfs_inode_plane_fr_count(struct rfs_inode_plane *p)
 
 int rfs_inode_plane_dump_fr(struct rfs_inode_plane *p,
 			    struct inode_dataplane_coordinate_free_range_t *out,
-			    u64 cap)
+			    u64 cap, u64 *out_need)
 {
 	struct rfs_rb_node *n2;
 	u64 i = 0, cnt = 0;
 	int rc = 0;
 
-	if (!p || !p->active || !out)
+	if (out_need)
+		*out_need = 0;
+	if (!p || !p->active)
+		return -EINVAL;
+	if (cap && !out)
 		return -EINVAL;
 	RFS_RWSEM_DOWN_READ(&p->fr_lock);
 	for (n2 = rfs_rb_first(&p->fr_pos); n2; n2 = rfs_rb_next(n2))
 		cnt++;
+	if (out_need)
+		*out_need = cnt;	/* 锁内实时条目数：cap 不足时供上层扩容重试 */
 	if (cap < cnt) {
-		rc = -ENOSPC;
+		rc = -ENOSPC;		/* 计数→拷贝之间集合增长：不再翻成 -EIO 中止 flush */
 		goto out;
 	}
 	for (n2 = rfs_rb_first(&p->fr_pos); n2; n2 = rfs_rb_next(n2)) {

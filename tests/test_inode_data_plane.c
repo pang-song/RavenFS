@@ -80,7 +80,7 @@ int main(void)
 	struct rfs_inode_plane_cfg cfg;
 	struct inode_dataplane_coordinate_free_range_t out[8];
 	struct rfs_inode_extent xe[4];
-	u64 a, b, blkbase;
+	u64 a, b, blkbase, need;
 	u32 off;
 	int i;
 
@@ -125,7 +125,7 @@ int main(void)
 
 	/* [4] free 融合 + 幂等 */
 	puts("[4] free 融合 / 幂等");
-	CHECK(rfs_inode_plane_dump_fr(&p, out, 8) == 0, "dump_fr ok");
+	CHECK(rfs_inode_plane_dump_fr(&p, out, 8, &need) == 0 && need == 1, "dump_fr ok");
 	/* fr 现 = {200,10}（{1,4}{100,2} 已耗尽） */
 	CHECK(out[0].base == 200 && out[0].len == 10, "fr = [200,210)");
 	rfs_inode_plane_free(&p, 100);
@@ -139,7 +139,7 @@ int main(void)
 
 	/* [5] dump_extents + set_direct + locate */
 	puts("[5] 翻译面 dump_extents / set_direct / locate");
-	CHECK(rfs_inode_plane_dump_extents(&p, xe, 4) == 0, "dump_extents ok");
+	CHECK(rfs_inode_plane_dump_extents(&p, xe, 4, &need) == 0 && need == 1, "dump_extents ok");
 	CHECK(xe[0].lblk == 0 && xe[0].length == PIECES * 2ULL, "extent dense");
 	rfs_inode_plane_set_direct(&p, 1000, PIECES);
 	CHECK(rfs_inode_plane_extent_count(&p) == 1, "set_direct -> 1 extent");
@@ -149,7 +149,8 @@ int main(void)
 	      blkbase == 1000 && off == 31 * RFS_IDP_INODE_BYTES, "locate idx31 in-piece");
 	CHECK(rfs_inode_plane_locate(&p, 32, &blkbase, &off) == 0 &&
 	      blkbase == 1002 && off == 0, "locate idx32 next piece");
-	CHECK(rfs_inode_plane_dump_extents(&p, xe, 0) == -ENOSPC, "dump cap 0 -> -ENOSPC");
+	CHECK(rfs_inode_plane_dump_extents(&p, xe, 0, &need) == -ENOSPC && need == 1,
+	      "dump cap 0 -> -ENOSPC + need=1");
 
 	/* [6] 耗尽 + grow 失败（打桩 block 恒 NO_HIT）*/
 	puts("[6] 耗尽 -> grow 失败 -> -ENOSPC");

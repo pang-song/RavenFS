@@ -626,9 +626,11 @@ static void test_dump_slice(void)
 	/* inode 面走数据面 fr 快照：[5,6) */
 	{
 		struct inode_dataplane_coordinate_free_range_t fr[4];
+		u64 need = 0;
 
 		CHECK(rfs_inode_plane_fr_count(&a.ino_plane) == 1, "idp fr count 1");
-		CHECK(rfs_inode_plane_dump_fr(&a.ino_plane, fr, 4) == 0, "idp dump_fr ok");
+		CHECK(rfs_inode_plane_dump_fr(&a.ino_plane, fr, 4, &need) == 0 && need == 1,
+		      "idp dump_fr ok");
 		CHECK(fr[0].base == 5 && fr[0].len == 1, "idp fr == [5,6)");
 	}
 
