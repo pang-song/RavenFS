@@ -90,8 +90,13 @@ static u64 ravenfs_data_alloc_anchored(struct super_block *sb, u64 anchor, u64 c
 	return rfs_allocator_block_alloc_hard(sbi->alloc, cnt, 0);
 }
 
-/* 同步落一个 4K 块（迁移物化/零填用；与装载侧同源 sb_bread + sync_dirty_buffer） */
-static int rfs_store_block(struct super_block *sb, u64 fs_blk, const void *buf)
+/* 同步落一个 4K 块（迁移物化/零填用；与装载侧同源 sb_bread + sync_dirty_buffer）。
+ * zero_fill 决定记账口径：
+ *   false → 文件数据块（迁移物化/内联内容），记 io_data_*；
+ *   true  → 零填（增长段/占位洞/尾块/DIO 回滚），记 io_zero_*。
+ * 两者都不进 io_write_*（纯元数据口径，v0.2.7 起）。 */
+static int rfs_store_block(struct super_block *sb, u64 fs_blk, const void *buf,
+			   bool zero_fill)
 {
 	struct ravenfs_sb_info *sbi = sb->s_fs_info;
 	struct buffer_head *bh = sb_bread(sb, ravenfs_dev_blk(sbi, fs_blk));
@@ -102,8 +107,13 @@ static int rfs_store_block(struct super_block *sb, u64 fs_blk, const void *buf)
 	mark_buffer_dirty(bh);
 	sync_dirty_buffer(bh);
 	brelse(bh);
-	RFS_STAT_INC(sb, io_write_ops);
-	RFS_STAT_ADD(sb, io_write_bytes, RAVENFS_BLOCK_SIZE);
+	if (zero_fill) {
+		RFS_STAT_INC(sb, io_zero_write_ops);
+		RFS_STAT_ADD(sb, io_zero_write_bytes, RAVENFS_BLOCK_SIZE);
+	} else {
+		RFS_STAT_INC(sb, io_data_write_ops);
+		RFS_STAT_ADD(sb, io_data_write_bytes, RAVENFS_BLOCK_SIZE);
+	}
 	return 0;
 }
 
@@ -121,8 +131,8 @@ static void ravenfs_dio_zero_run(struct super_block *sb, u64 blk, u32 cnt)
 				    blk, cnt, err);
 		return;
 	}
-	RFS_STAT_ADD(sb, io_write_bytes, (u64)cnt << RAVENFS_BLK_SHIFT);
-	RFS_STAT_ADD(sb, io_write_ops, cnt);
+	RFS_STAT_ADD(sb, io_zero_write_bytes, (u64)cnt << RAVENFS_BLK_SHIFT);
+	RFS_STAT_ADD(sb, io_zero_write_ops, cnt);
 }
 
 /* D-4：登记本次 DIO 写「洞→立刻分配」的新物理 run（失败时统一清零）。
@@ -203,7 +213,7 @@ static int ravenfs_migrate_inline_direct(struct super_block *sb, struct raven_In
 	 * pos_blk==0 时写域覆盖 [pos,end)，但 block 0 的 [0,pos) 须保留 inline。 */
 	memset(buf, 0, RAVENFS_BLOCK_SIZE);
 	memcpy(buf, r->inline_data, min_t(u64, old_size, RAVENFS_INLINE_BYTES));
-	err = rfs_store_block(sb, run, buf);
+	err = rfs_store_block(sb, run, buf, false);
 	if (err)
 		goto err_free_run;
 
@@ -214,7 +224,7 @@ static int ravenfs_migrate_inline_direct(struct super_block *sb, struct raven_In
 	if (pos_blk > 1) {
 		memset(buf, 0, RAVENFS_BLOCK_SIZE);
 		for (b = 1; b < pos_blk; b++) {
-			err = rfs_store_block(sb, run + b, buf);
+			err = rfs_store_block(sb, run + b, buf, true);
 			if (err)
 				goto err_free_run;
 		}
@@ -223,7 +233,7 @@ static int ravenfs_migrate_inline_direct(struct super_block *sb, struct raven_In
 	 * end_blk==1 时唯一块即 block 0，无需（且不可）二次零填。 */
 	if (end_blk > 1 && ((u64)end & (RAVENFS_BLOCK_SIZE - 1))) {
 		memset(buf, 0, RAVENFS_BLOCK_SIZE);
-		err = rfs_store_block(sb, run + end_blk - 1, buf);
+		err = rfs_store_block(sb, run + end_blk - 1, buf, true);
 		if (err)
 			goto err_free_run;
 	}
@@ -284,13 +294,13 @@ static int ravenfs_write_migrate_inline(struct super_block *sb, struct inode *in
 		/* 块 0 = 旧 inline + 零填 */
 		memset(buf, 0, RAVENFS_BLOCK_SIZE);
 		memcpy(buf, r->inline_data, min_t(u64, old_size, RAVENFS_INLINE_BYTES));
-		err = rfs_store_block(sb, run, buf);
+		err = rfs_store_block(sb, run, buf, false);
 		if (err)
 			goto err_free_run;
 		/* 尾块零填（若 end 未块对齐；中间块写全覆，无需落盘） */
 		if (end_blk > 1 && ((u64)end & (RAVENFS_BLOCK_SIZE - 1))) {
 			memset(buf, 0, RAVENFS_BLOCK_SIZE);
-			err = rfs_store_block(sb, run + end_blk - 1, buf);
+			err = rfs_store_block(sb, run + end_blk - 1, buf, true);
 			if (err)
 				goto err_free_run;
 		}
@@ -328,7 +338,7 @@ static int ravenfs_write_migrate_inline(struct super_block *sb, struct inode *in
 			memset(buf, 0, RAVENFS_BLOCK_SIZE);
 			memcpy(buf, r->inline_data, min_t(u64, old_size, RAVENFS_INLINE_BYTES));
 			tmp = root;			/* 空树入口：PTR_INVALID */
-			err = rfs_store_block(sb, run0, buf);
+			err = rfs_store_block(sb, run0, buf, false);
 			if (!err) {
 				struct extent_t e0;
 
@@ -414,7 +424,7 @@ static int ravenfs_write_migrate_direct(struct super_block *sb, struct inode *in
 		return -ENOMEM;
 	}
 	for (i = 0; i < grow; i++) {
-		err = rfs_store_block(sb, run + i, zbuf);
+		err = rfs_store_block(sb, run + i, zbuf, true);
 		if (err) {
 			kfree(zbuf);
 			(void)rfs_allocator_block_free(sbi->alloc, run, grow);
@@ -834,6 +844,9 @@ static int ravenfs_dio_write_end_io(struct kiocb *iocb, ssize_t size, int error,
 		return error;
 
 	if (!rollback) {
+		/* 数据块提交口径：DIO 绕开 writeback 路径，此处按成功字节数记账 */
+		RFS_STAT_ADD(inode->i_sb, io_data_write_bytes, (u64)size);
+		RFS_STAT_INC(inode->i_sb, io_data_write_ops);
 		if (end > i_size_read(inode))
 			i_size_write(inode, end);
 		ses = ravenfs_inode_session_get(inode->i_sb,

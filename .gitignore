@@ -82,3 +82,10 @@ nvmelog.txt
 
 # audit 全盘 trace 日志（大体积测试工件）
 audit/*_audit_log.txt
+
+# TBW 采样运行产物（rfs_tbw.sh / rfs_meta_sample.sh 输出）
+tbw.csv
+tbw.log
+
+# NVMe 全盘日志快照（大体积，含盘面清单）
+nvmelog*.txt

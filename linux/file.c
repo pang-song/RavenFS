@@ -81,7 +81,19 @@ static ssize_t ravenfs_writeback_range(struct iomap_writepage_ctx *wpc,
 	if (wpc->iomap.type != IOMAP_MAPPED && wpc->iomap.type != IOMAP_HOLE)
 		return -EIO;
 
-	return iomap_add_to_ioend(wpc, folio, pos, end_pos, len);
+	/* 数据块提交口径（v0.2.7）：buffered 脏页与 mmap 脏页共用本入口，
+	 * 这是唯一能覆盖 mmap 的计数点（mmap store 不经过 write_iter）。 */
+	{
+		ssize_t ret = iomap_add_to_ioend(wpc, folio, pos, end_pos, len);
+
+		/* 7.2 返回已处理字节数；旧语义成功返 0 → 以本次 len 兜底 */
+		if (ret >= 0) {
+			RFS_STAT_ADD(inode->i_sb, io_data_write_bytes,
+				     ret > 0 ? (u64)ret : (u64)len);
+			RFS_STAT_INC(inode->i_sb, io_data_write_ops);
+		}
+		return ret;
+	}
 }
 
 static const struct iomap_writeback_ops ravenfs_writeback_ops = {

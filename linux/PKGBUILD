@@ -3,7 +3,15 @@
 #   内核更新：DKMS alpm hook 自动为每个已装内核重编（需对应 *-headers）。
 #   initramfs：自带 /etc/mkinitcpio.conf.d/ravenfs.conf → 自动入镜像。
 #
-# pkgver=0.2.6（2026-11-14）—— 本版本内容：
+# pkgver=0.2.7（2026-11-14）—— 本版本内容：
+#   · TBW 计数口径三分账：io_write_* 收敛为**纯元数据**（mdata 行 / 位图 /
+#     SB / dentry / xattr / 压实），新增 io_data_*（文件数据块：buffered+mmap
+#     写回 / DIO / 迁移物化）与 io_zero_*（零填：增长段 / 占位洞 / 尾块 /
+#     DIO 回滚）。此前零填混入元数据、mmap 数据写回完全不可见。
+#   · **仅改计数器口径，不改写路径行为**（设计方裁定：本轮不做 VM 验证，
+#     零填/增长逻辑保持 v0.2.6 原样，只把账分准）。
+#
+# pkgver=0.2.6（2026-11-14）—— 上一版本内容：
 #   · 修复 inode 数据面 fr / extent dump 的「计数→拷贝」TOCTOU：
 #     dump_* 在同一把读锁内报告实时条目数，适配层按 need 扩容重试；
 #     并发 inode free/grow 不再让 flush 因 -ENOSPC→-EIO 整轮中止。
@@ -22,7 +30,7 @@
 # 包内容沿用 0.2.5：DKMS 源快照 + 公共盘面契约头
 # /usr/include/ravenfs/{disk_struct_v2.0.h, magics.h, rc.hpp} + /usr/bin/rfs_cachectl。
 pkgname=ravenfs-dkms
-pkgver=0.2.6
+pkgver=0.2.7
 
 pkgrel=1
 pkgdesc="RavenFS (experimental) kernel module, built via DKMS"

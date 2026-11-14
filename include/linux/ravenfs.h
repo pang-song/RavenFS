@@ -194,11 +194,19 @@ struct ravenfs_sb_stats {
 	atomic64_t	ttl_rounds;
 	atomic64_t	ttl_round_errs;
 
-	/* E. 块设备 IO io_（5） */
+	/* E. 块设备 IO io_（9）—— 写入三分账，互斥不重叠：
+	 *   io_write_* 纯元数据：mdata 行 / 位图 checkpoint / SB / dentry / xattr / 压实
+	 *   io_data_*  文件数据块：buffered+mmap 写回 / DIO / 迁移物化（非零内容）
+	 *   io_zero_*  零填：direct 增长/占位洞/尾块 / DIO 失败回滚
+	 * 合计（三项 + fr 快照 al_idp_snap_blocks×4K）= 本模块提交给块层的全部写。 */
 	atomic64_t	io_read_ops;
 	atomic64_t	io_read_bytes;
 	atomic64_t	io_write_ops;
 	atomic64_t	io_write_bytes;
+	atomic64_t	io_data_write_ops;
+	atomic64_t	io_data_write_bytes;
+	atomic64_t	io_zero_write_ops;
+	atomic64_t	io_zero_write_bytes;
 	atomic64_t	io_flush_ops;
 
 	/* F. 运行时树分配器 al_（47）—— **独立子结构**（见 struct ravenfs_al_stats）。

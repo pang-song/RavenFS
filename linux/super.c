@@ -100,6 +100,8 @@ static const char *const ravenfs_stat_names[] = {
 	"md_drop", "md_idle_squeeze",
 	/* D ttl_ */ "ttl_rounds", "ttl_round_errs",
 	/* E io_ */  "io_read_ops", "io_read_bytes", "io_write_ops", "io_write_bytes",
+	"io_data_write_ops", "io_data_write_bytes",
+	"io_zero_write_ops", "io_zero_write_bytes",
 	"io_flush_ops",
 	/* G ext_ */ "ext_lookup", "ext_insert", "ext_split", "ext_new_root",
 	"ext_balance", "ext_unmap", "ext_node_reads", "ext_nd_ops", "ext_idp_ops",
