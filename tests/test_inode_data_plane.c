@@ -7,7 +7,8 @@
  * grow 所需的 block 分配符号由本文件打桩（证明面不依赖 router 实现）。
  *
  * 覆盖：init 校验/自清理 · 翻译面(dump_extents/locate) · 空闲面 best-fit 头分配
- * · free 融合/幂等 · test · capacity/free_total · grow 失败路径 · set_direct · 池平衡。
+ * · free 融合/幂等 · test · capacity/free_total · grow 失败路径 · set_direct · 池平衡
+ * · 空闲面版本语义（P0-A 惰性写回：真实变更才推进 gen，无变更保持 clean）。
  */
 #include "ravenfs_allocator_top.h"	/* rfs_inode_plane + rfs_allocator 前向/声明 */
 
@@ -23,10 +24,13 @@ static int g_pass = 0, g_fail = 0;
 } while (0)
 
 /* ══════════════════ grow 打桩（本测试不链 router：证明面自足）══════════════════ */
+static bool g_blk_ok;			/* true → grow 可成功（返回 g_blk_base）*/
+static u64  g_blk_base;
+
 u64 rfs_allocator_block_alloc_hard(struct rfs_allocator *self, u64 n, u8 align)
 {
 	(void)self; (void)n; (void)align;
-	return RFS_IV_NO_HIT;			/* 恒失败：grow 走 -ENOSPC 路径 */
+	return g_blk_ok ? g_blk_base : RFS_IV_NO_HIT;
 }
 int rfs_allocator_block_free(struct rfs_allocator *self, u64 base, u64 count)
 {
@@ -107,6 +111,7 @@ int main(void)
 	CHECK(rfs_inode_plane_pieces(&p) == PIECES, "pieces==8");
 	CHECK(rfs_inode_plane_free_total(&p) == 16, "free_total==16");
 	CHECK(rfs_inode_plane_extent_count(&p) == 1, "extent_count==1");
+	CHECK(rfs_inode_plane_fr_dirty(&p) == false, "init 载入盘面 -> clean");
 	CHECK(rfs_inode_plane_test(&p, 0) == true, "idx0 root allocated");
 	CHECK(rfs_inode_plane_test(&p, 1) == false, "idx1 free (in fr)");
 	CHECK(rfs_inode_plane_test(&p, TOTAL_INO) == false, "OOB not allocated");
@@ -125,7 +130,7 @@ int main(void)
 
 	/* [4] free 融合 + 幂等 */
 	puts("[4] free 融合 / 幂等");
-	CHECK(rfs_inode_plane_dump_fr(&p, out, 8, &need) == 0 && need == 1, "dump_fr ok");
+	CHECK(rfs_inode_plane_dump_fr(&p, out, 8, &need, NULL) == 0 && need == 1, "dump_fr ok");
 	/* fr 现 = {200,10}（{1,4}{100,2} 已耗尽） */
 	CHECK(out[0].base == 200 && out[0].len == 10, "fr = [200,210)");
 	rfs_inode_plane_free(&p, 100);
@@ -163,8 +168,66 @@ int main(void)
 	CHECK(rfs_inode_plane_free_total(&p) == 0, "fr drained");
 	CHECK(rfs_inode_plane_alloc(&p, &a) == -ENOSPC, "grow fail -> -ENOSPC");
 
-	/* [7] fini + 池平衡 */
-	puts("[7] fini / 池平衡");
+	/* [7] 惰性写回版本语义（P0-A）：真实变更才推进 gen */
+	puts("[7] 惰性写回：fr_gen / fr_gen_synced");
+	{
+		u64 g0 = 0, g1 = 0, g2 = 0;
+
+		CHECK(rfs_inode_plane_fr_dirty(&p) == true, "churn 后 dirty");
+		CHECK(rfs_inode_plane_dump_fr(&p, out, 8, &need, &g0) == 0 && need == 0,
+		      "fr 已排空（need=0）");
+		CHECK(g0 > 0, "gen 已随真实变更推进");
+		rfs_inode_plane_fr_mark_synced(&p, g0);
+		CHECK(rfs_inode_plane_fr_dirty(&p) == false, "mark_synced(当前) -> clean");
+
+		/* set_direct 只动翻译面：fr 不变 → 不置脏 */
+		rfs_inode_plane_set_direct(&p, 2000, PIECES);
+		CHECK(rfs_inode_plane_fr_dirty(&p) == false, "set_direct 不置脏");
+
+		/* root / 越界释放：不是真实变更 → 仍 clean */
+		rfs_inode_plane_free(&p, 0);
+		rfs_inode_plane_free(&p, TOTAL_INO + 7);
+		CHECK(rfs_inode_plane_fr_dirty(&p) == false, "非变更释放仍 clean");
+
+		/* grow 失败（打桩 NO_HIT）：-ENOSPC 且不置脏 */
+		CHECK(rfs_inode_plane_alloc(&p, &a) == -ENOSPC, "grow fail -> -ENOSPC");
+		CHECK(rfs_inode_plane_fr_dirty(&p) == false, "失败分配不置脏");
+
+		/* 真实 free → dirty；旧 gen 清不掉 */
+		rfs_inode_plane_free(&p, 100);
+		rfs_inode_plane_free(&p, 100);			/* 幂等 */
+		CHECK(rfs_inode_plane_fr_dirty(&p) == true, "free -> dirty");
+		rfs_inode_plane_fr_mark_synced(&p, g0);		/* 旧版本 */
+		CHECK(rfs_inode_plane_fr_dirty(&p) == true, "mark_synced(旧 gen) 无效");
+		CHECK(rfs_inode_plane_dump_fr(&p, out, 8, &need, &g1) == 0 &&
+		      need == 1 && out[0].base == 100 && out[0].len == 1,
+		      "dump [100,101)");
+		CHECK(g1 != g0, "gen 严格推进");
+		/* cap 不足时也必须给出与内容同一把锁的版本 */
+		CHECK(rfs_inode_plane_dump_fr(&p, out, 0, &need, &g2) == -ENOSPC &&
+		      need == 1 && g2 == g1, "cap0 -> -ENOSPC + need + gen 有效");
+		rfs_inode_plane_fr_mark_synced(&p, g1);
+		CHECK(rfs_inode_plane_fr_dirty(&p) == false, "mark_synced(新 gen) -> clean");
+
+		/* grow 成功同样置脏（新片进 fr）*/
+		g_blk_ok = true;
+		g_blk_base = 1016;
+		CHECK(rfs_inode_plane_alloc(&p, &a) == 0 && a == 100,
+		      "先吃尽余段 [100,101)");
+		CHECK(rfs_inode_plane_alloc(&p, &a) == 0 && a == 256,
+		      "触顶 -> grow -> 取新片首 inode");
+		CHECK(rfs_inode_plane_fr_dirty(&p) == true, "grow -> dirty");
+		CHECK(rfs_inode_plane_free_total(&p) == 31, "新片 32 - 已取 1 == 31");
+		g_blk_ok = false;
+		CHECK(rfs_inode_plane_dump_fr(&p, out, 8, &need, &g2) == 0 &&
+		      need == 1 && out[0].base == 257 && out[0].len == 31,
+		      "dump 新片余段 [257,288)");
+		rfs_inode_plane_fr_mark_synced(&p, g2);
+		CHECK(rfs_inode_plane_fr_dirty(&p) == false, "grow 快照落地 -> clean");
+	}
+
+	/* [8] fini + 池平衡 */
+	puts("[8] fini / 池平衡");
 	rfs_inode_plane_fini(&p);
 	CHECK(!p.active, "fini inactive");
 	rfs_inode_plane_fini(&p);		/* 幂等 */

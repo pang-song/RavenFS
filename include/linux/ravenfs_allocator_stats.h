@@ -92,7 +92,7 @@ enum rfs_al_stat {
 	AL_IDP_FR_MERGE,	/* inode 数据面 fr 释放与邻接融合次数 */
 	AL_IDP_TREE_DUMP,	/* inode 数据面翻译面 dump_extents 次数 */
 	AL_IDP_TREE_BUILD,	/* 映射树 bulk build 次数 */
-	AL_IDP_SNAP_WRITE,	/* 扁 fr 快照写次数 */
+	AL_IDP_SNAP_WRITE,	/* 扁 fr 快照写次数（仅空闲面真实变更时；idle 不增长） */
 	AL_IDP_SNAP_READ,	/* 扁 fr 快照读次数 */
 	AL_IDP_SNAP_BLOCKS,	/* 扁 fr 快照写累计块数 */
 	AL_IDP_COMPACT_OK,	/* 挂载期压实 tree→direct 成功次数（挂载加速）*/

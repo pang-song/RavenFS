@@ -195,10 +195,12 @@ static int ip_grow_locked(struct rfs_inode_plane *p)
 	RFS_RWSEM_UP_WRITE(&p->extent_lock);
 
 	if (ip_insert_both(p, old_pieces * RFS_IDP_INODES_PER_PIECE,
-			   (u64)k * RFS_IDP_INODES_PER_PIECE) == 0)
+			   (u64)k * RFS_IDP_INODES_PER_PIECE) == 0) {
 		p->fr_free += (u64)k * RFS_IDP_INODES_PER_PIECE;
-	else
+		p->fr_gen++;		/* 空闲面真实变更 → 需落盘 */
+	} else {
 		RFS_LOG("ravenfs: inode plane grow: fr 插入失败（inode 泄漏 k=%u）\n", k);
+	}
 	RFS_AL_STAT1(p->owner->stat, AL_IDP_GROW);
 	RFS_AL_STAT(p->owner->stat, AL_IDP_GROW_PIECES, k);
 	return 0;
@@ -250,6 +252,9 @@ int rfs_inode_plane_init(struct rfs_inode_plane *p,
 		goto bad;
 	p->ext_n = cfg->extent_count;
 	p->pieces = cfg->pieces;
+	/* 空闲面版本：载入盘面即已持久基线 → 与 synced 相等（clean）。 */
+	p->fr_gen = 0;
+	p->fr_gen_synced = 0;
 
 	/* ── 空闲面：范围 / idx0 / 重叠校验 + 双挂 ── */
 	total = p->pieces * RFS_IDP_INODES_PER_PIECE;
@@ -298,6 +303,8 @@ void rfs_inode_plane_fini(struct rfs_inode_plane *p)
 	p->ext_n = 0;
 	p->ext_cap = 0;
 	p->fr_free = 0;
+	p->fr_gen = 0;
+	p->fr_gen_synced = 0;
 	p->pieces = 0;
 	p->active = false;
 }
@@ -339,6 +346,7 @@ int rfs_inode_plane_alloc(struct rfs_inode_plane *p, u64 *out_inum)
 		p->mem.free(p->mem.ctx, iv);
 	}
 	p->fr_free -= 1;
+	p->fr_gen++;			/* 空闲面真实变更 → 需落盘 */
 	*out_inum = b;
 	RFS_RWSEM_UP_WRITE(&p->fr_lock);
 	return 0;
@@ -399,6 +407,7 @@ void rfs_inode_plane_free(struct rfs_inode_plane *p, u64 inum)
 		(void)ip_insert_both(p, inum, 1);
 	}
 	p->fr_free += 1;
+	p->fr_gen++;			/* 空闲面真实变更 → 需落盘 */
 	RFS_RWSEM_UP_WRITE(&p->fr_lock);
 }
 
@@ -538,7 +547,7 @@ u64 rfs_inode_plane_fr_count(struct rfs_inode_plane *p)
 
 int rfs_inode_plane_dump_fr(struct rfs_inode_plane *p,
 			    struct inode_dataplane_coordinate_free_range_t *out,
-			    u64 cap, u64 *out_need)
+			    u64 cap, u64 *out_need, u64 *out_gen)
 {
 	struct rfs_rb_node *n2;
 	u64 i = 0, cnt = 0;
@@ -546,6 +555,8 @@ int rfs_inode_plane_dump_fr(struct rfs_inode_plane *p,
 
 	if (out_need)
 		*out_need = 0;
+	if (out_gen)
+		*out_gen = 0;
 	if (!p || !p->active)
 		return -EINVAL;
 	if (cap && !out)
@@ -555,6 +566,10 @@ int rfs_inode_plane_dump_fr(struct rfs_inode_plane *p,
 		cnt++;
 	if (out_need)
 		*out_need = cnt;	/* 锁内实时条目数：cap 不足时供上层扩容重试 */
+	/* 版本必须与内容同一把锁内取出：否则「拷贝 → 取版本」之间若有变更，
+	 * 会把新版本当成这次快照的版本，落盘后误清脏 = 丢更新。*/
+	if (out_gen)
+		*out_gen = p->fr_gen;
 	if (cap < cnt) {
 		rc = -ENOSPC;		/* 计数→拷贝之间集合增长：不再翻成 -EIO 中止 flush */
 		goto out;
@@ -570,6 +585,28 @@ int rfs_inode_plane_dump_fr(struct rfs_inode_plane *p,
 out:
 	RFS_RWSEM_UP_READ(&p->fr_lock);
 	return rc;
+}
+
+bool rfs_inode_plane_fr_dirty(struct rfs_inode_plane *p)
+{
+	bool d;
+
+	if (!p || !p->active)
+		return false;
+	RFS_RWSEM_DOWN_READ(&p->fr_lock);
+	d = (p->fr_gen != p->fr_gen_synced);
+	RFS_RWSEM_UP_READ(&p->fr_lock);
+	return d;
+}
+
+void rfs_inode_plane_fr_mark_synced(struct rfs_inode_plane *p, u64 gen)
+{
+	if (!p || !p->active)
+		return;
+	RFS_RWSEM_DOWN_WRITE(&p->fr_lock);
+	if (p->fr_gen == gen)		/* 期间有变更 → gen 不符 → 保持脏 */
+		p->fr_gen_synced = gen;
+	RFS_RWSEM_UP_WRITE(&p->fr_lock);
 }
 
 /* ══════════════════════ 挂载期压实提交 ══════════════════════

@@ -85,6 +85,10 @@ struct rfs_inode_plane {
 	struct rfs_rb_root	fr_pos;
 	struct rfs_rb_root	fr_size;
 	u64			fr_free;
+	/* 空闲面版本（P0-A 惰性写回）：真实变更 +1；synced = 已落盘快照的版本。
+	 * 二者相等 ⇔ 内存 fr 与盘面一致（挂载载入即基线）。均受 fr_lock 保护。*/
+	u64			fr_gen;
+	u64			fr_gen_synced;
 };
 
 /* ══════════════════════════ 生命周期 ══════════════════════════ */
@@ -120,10 +124,17 @@ int	rfs_inode_plane_dump_extents(struct rfs_inode_plane *p,
 				     struct rfs_inode_extent *out, u64 cap,
 				     u64 *out_need);
 u64	rfs_inode_plane_fr_count(struct rfs_inode_plane *p);
-/* 空闲面全量（base 序）拷入 out；cap 语义 / *out_need 同 dump_extents。 */
+/* 空闲面全量（base 序）拷入 out；cap 语义 / *out_need 同 dump_extents。
+ * *out_gen（可空）= 与本次拷贝**同一把读锁内**的 fr 版本：落盘成功后按它
+ * 调 fr_mark_synced()，期间若有并发变更则 gen 不符、保持脏、下轮补写。 */
 int	rfs_inode_plane_dump_fr(struct rfs_inode_plane *p,
 				struct inode_dataplane_coordinate_free_range_t *out,
-				u64 cap, u64 *out_need);
+				u64 cap, u64 *out_need, u64 *out_gen);
+/* 空闲面是否有未落盘变更（fr_gen != fr_gen_synced）。读锁。 */
+bool	rfs_inode_plane_fr_dirty(struct rfs_inode_plane *p);
+/* 落盘成功 + ctl 已发布后调用：仅当 gen 仍等于当前版本才推进 synced。
+ * 任何早退路径不调用 → 保持脏 → 下轮重试（错误路径零记账）。写锁。 */
+void	rfs_inode_plane_fr_mark_synced(struct rfs_inode_plane *p, u64 gen);
 
 /* 挂载期压实提交：把翻译面整体替换为单连续 direct 段 [0, pieces*2) → phys_base。
  * 逻辑空间/片数/fr 均不变（fr 坐标 = inode，与物理搬迁无关）。翻译写锁内一次性替换

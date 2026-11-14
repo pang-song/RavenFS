@@ -628,7 +628,7 @@ static int rfs_inode_plane_snapshot_extents(struct rfs_inode_plane *p,
 
 static int rfs_inode_plane_snapshot_fr(struct rfs_inode_plane *p,
 				       struct inode_dataplane_coordinate_free_range_t **out,
-				       u64 *out_n)
+				       u64 *out_n, u64 *out_gen)
 {
 	struct inode_dataplane_coordinate_free_range_t *buf;
 	u64 cap = rfs_inode_plane_fr_count(p);
@@ -636,16 +636,18 @@ static int rfs_inode_plane_snapshot_fr(struct rfs_inode_plane *p,
 
 	*out = NULL;
 	*out_n = 0;
+	*out_gen = 0;
 	for (;;) {
-		u64 need = 0;
+		u64 need = 0, gen = 0;
 
 		buf = cap ? kmalloc_array(cap, sizeof(*buf), GFP_KERNEL) : NULL;
 		if (cap && !buf)
 			return -ENOMEM;
-		rc = rfs_inode_plane_dump_fr(p, buf, cap, &need);
+		rc = rfs_inode_plane_dump_fr(p, buf, cap, &need, &gen);
 		if (!rc) {
 			*out = buf;
 			*out_n = need;
+			*out_gen = gen;
 			return 0;
 		}
 		kfree(buf);
@@ -727,11 +729,17 @@ static int ravenfs_inode_plane_sync(struct super_block *sb)
 	sbi->ra_inode_count = pieces * RFS_IDP_INODES_PER_PIECE;
 
 	/* ── ①b fr：hard_alloc 新区 → 整段写（逐块 sync 落盘）→ 发布新 ctl → 释放旧扁区 ──
+	 * P0-A 惰性写回：空闲面与盘面一致时**什么都不做**——不分配、不写块、不动
+	 * ctl/count、不计 al_idp_snap_write。落盘成功后按 dump 时的版本 mark_synced；
+	 * 期间若有并发 alloc/free/grow，版本不符 → 保持脏 → 下轮 checkpoint 补写。
 	 * 加固：旧 fr 改为**最后**释放。原顺序「先释放旧 → 分配/写新」在 alloc 失败
 	 * （-ENOSPC/-ENOMEM/-EIO）时已把旧 fr 释放，而 sbi->inode_data_fr_ctl 仍指旧
 	 * → on-disk SB 指向已释放块。新顺序保证任何早退路径旧 fr 仍然完好。 */
+	if (!rfs_inode_plane_fr_dirty(p))
+		return 0;
+
 	{
-		u64 fn = 0;
+		u64 fn = 0, gen = 0;
 		struct inode_dataplane_coordinate_free_range_t *fa = NULL;
 		u64 bytes, blks, new_fr, b;
 		u64 ofr = RFS_IDP_FR_CTL_PTR(sbi->inode_data_fr_ctl);
@@ -744,7 +752,7 @@ static int ravenfs_inode_plane_sync(struct super_block *sb)
 			obl = DIV_ROUND_UP_ULL(sizeof(*h) + ofn * sizeof(*fa),
 					       RAVENFS_BLOCK_SIZE);
 		/* 同 ①a：锁内快照 + 容量不足按实时条目数扩容重试 */
-		rc = rfs_inode_plane_snapshot_fr(p, &fa, &fn);
+		rc = rfs_inode_plane_snapshot_fr(p, &fa, &fn, &gen);
 		if (rc)
 			return rc;
 		bytes = sizeof(*h) + fn * sizeof(*fa);
@@ -795,6 +803,9 @@ static int ravenfs_inode_plane_sync(struct super_block *sb)
 		kfree(fa);
 		sbi->inode_data_fr_ctl = RFS_IDP_FR_CTL_PACK(new_fr);
 		sbi->inode_data_fr_count = fn;
+		/* 新快照已逐块 sync 且 ctl 已发布 → 推进已落盘版本（并发变更会让
+		 * mark_synced 变成 no-op，下轮重写）。*/
+		rfs_inode_plane_fr_mark_synced(p, gen);
 		/* 新 fr 已逐块 sync 落盘且 ctl 已切换 → 此时才回收旧扁区 */
 		if (ofr != RFS_IDP_FR_CTL_PTR_INVALID)
 			(void)rfs_allocator_block_free(a, ofr, obl);

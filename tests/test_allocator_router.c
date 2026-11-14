@@ -626,11 +626,11 @@ static void test_dump_slice(void)
 	/* inode 面走数据面 fr 快照：[5,6) */
 	{
 		struct inode_dataplane_coordinate_free_range_t fr[4];
-		u64 need = 0;
+		u64 need = 0, gen = 0;
 
 		CHECK(rfs_inode_plane_fr_count(&a.ino_plane) == 1, "idp fr count 1");
-		CHECK(rfs_inode_plane_dump_fr(&a.ino_plane, fr, 4, &need) == 0 && need == 1,
-		      "idp dump_fr ok");
+		CHECK(rfs_inode_plane_dump_fr(&a.ino_plane, fr, 4, &need, &gen) == 0 &&
+		      need == 1, "idp dump_fr ok");
 		CHECK(fr[0].base == 5 && fr[0].len == 1, "idp fr == [5,6)");
 	}
 
@@ -745,6 +745,50 @@ static void test_block_bbdb(void)
 	raw_free(&i);
 }
 
+/* ══════════════════ 9. inode 面 fr 惰性写回语义（P0-A）══════════════════ */
+static void test_inode_fr_dirty(void)
+{
+	struct raw b, i;
+	struct rfs_slices_cfg cfg;
+	struct rfs_allocator a;
+	struct inode_dataplane_coordinate_free_range_t fr[4];
+	u64 n1 = 0, n2 = 0, need = 0, gen = 0, gen2 = 0;
+
+	puts("[9] inode 面 fr 版本（惰性写回）");
+
+	raw_init(&b, BITS);
+	raw_init(&i, BITS);
+	raw_clear(&i, 32770, 1);	/* slice1 */
+	raw_clear(&i, 98304, 1);	/* slice3 */
+	make_cfg(&cfg, &b, &i, 4);
+	CHECK(rfs_allocator_init(&a, &cfg) == 0, "fr: ctor ok");
+	/* 挂载载入盘面 = 已持久基线 */
+	CHECK(rfs_inode_plane_fr_dirty(&a.ino_plane) == false, "fr: 载入即 clean");
+	CHECK(rfs_inode_plane_dump_fr(&a.ino_plane, fr, 4, &need, &gen) == 0 &&
+	      need == 2 && gen == 0, "fr: 基线快照 need=2 gen=0");
+
+	CHECK(rfs_allocator_inode_alloc(&a, &n1) == 0, "fr: inode_alloc");
+	CHECK(rfs_inode_plane_fr_dirty(&a.ino_plane) == true, "fr: alloc -> dirty");
+	CHECK(rfs_inode_plane_dump_fr(&a.ino_plane, fr, 4, &need, &gen2) == 0 &&
+	      need == 1 && gen2 != gen, "fr: 内容与版本同时推进");
+
+	/* 落盘成功后按快照版本清脏；旧版本清不掉 */
+	rfs_inode_plane_fr_mark_synced(&a.ino_plane, gen);
+	CHECK(rfs_inode_plane_fr_dirty(&a.ino_plane) == true, "fr: 旧 gen 清不掉");
+	rfs_inode_plane_fr_mark_synced(&a.ino_plane, gen2);
+	CHECK(rfs_inode_plane_fr_dirty(&a.ino_plane) == false, "fr: 当前 gen 清掉");
+
+	CHECK(rfs_allocator_inode_alloc(&a, &n2) == 0, "fr: inode_alloc #2");
+	CHECK(rfs_inode_plane_fr_dirty(&a.ino_plane) == true, "fr: 再 alloc -> dirty");
+	rfs_allocator_inode_free(&a, n1);
+	rfs_allocator_inode_free(&a, n2);
+	CHECK(rfs_inode_plane_fr_dirty(&a.ino_plane) == true, "fr: free -> dirty");
+
+	rfs_allocator_fini(&a);
+	raw_free(&b);
+	raw_free(&i);
+}
+
 int main(void)
 {
 	printf("=== ravenfs_allocator_router smoke tests ===\n");
@@ -757,6 +801,7 @@ int main(void)
 	test_inode();
 	test_dump_slice();
 	test_block_bbdb();
+	test_inode_fr_dirty();
 	test_shutdown_drain();
 
 	printf("--- pool: allocs=%llu frees=%llu live=%llu\n",

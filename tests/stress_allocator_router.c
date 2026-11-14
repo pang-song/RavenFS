@@ -865,6 +865,7 @@ static void check_dump_side(const char *tag, int ino_sd)
 		struct inode_dataplane_coordinate_free_range_t *fr;
 		u64 n = rfs_inode_plane_fr_count(&g_a.ino_plane);
 		u64 dn = 0;
+		u64 gen = 0;
 		u64 k = 0, p = 0;
 		int ok = 1;
 
@@ -875,7 +876,7 @@ static void check_dump_side(const char *tag, int ino_sd)
 			g_div = 1;
 			return;
 		}
-		if (rfs_inode_plane_dump_fr(&g_a.ino_plane, fr, n, &dn) != 0) {
+		if (rfs_inode_plane_dump_fr(&g_a.ino_plane, fr, n, &dn, &gen) != 0) {
 			FAILF("%s: idp dump_fr rc!=0", tag);
 			g_div = 1;
 			free(fr);
