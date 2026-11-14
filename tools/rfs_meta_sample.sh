@@ -362,6 +362,10 @@ if [ -n "$DIFF" ]; then
 	note "数据块提交      : $(fmt_size "$data_d")  (io_data_write_bytes：写回+DIO)"
 	note "零填            : $(fmt_size "$zero_d")  (io_zero_write_bytes)"
 	note "用户载荷        : $(fmt_size "$user_d")  (op_write_bytes，syscall 口径)"
+	if [ "$data_d" -gt 0 ]; then
+		note "元数据 / 数据块 : $(awk -v m="$meta_d" -v d="$data_d" 'BEGIN{printf "%.2f%%", m*100/d}')"
+		note "零填 / 数据块   : $(awk -v z="$zero_d" -v d="$data_d" 'BEGIN{printf "%.2f%%", z*100/d}')"
+	fi
 	if [ "$dev_d" -gt 0 ]; then
 		acc=$(( meta_d + data_d + zero_d ))
 		note "设备层写入      : $(fmt_size "$dev_d")   未归属 $(fmt_size $(( dev_d - acc > 0 ? dev_d - acc : 0 )))  (swap/mmap 分流/块层)"

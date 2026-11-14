@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # rfs_tbw.sh —— 审计 RavenFS 挂载点所属块设备的写入构成（TBW），
-#              把「用户数据 / 元数据 / swap / 未归属」分开记账，全程不要 root。
+#              把「数据块 / 零填 / 元数据 / swap / 未归属」分开记账，全程不要 root。
+#
+# 口径基线：ravenfs-dkms 0.2.7（TBW 计数三分账）。0.2.6 及以前无
+# io_data_/io_zero_，脚本会自动提示并按旧口径退化显示。
 #
 # 为什么需要拆账：
-#   · op_write_bytes 只统计 write_iter（buffered + O_DIRECT）；
-#     mmap 脏页回写 **不计数**。
+#   · op_write_bytes 只统计 write_iter（buffered + O_DIRECT），是 **syscall 载荷**
+#     口径；mmap 不经过它。0.2.7 起用 io_data_write_bytes（写回提交层）作为数据桶。
+#   · 零填（direct 增长段 / 占位洞 / 尾块 / DIO 回滚）是 **数据放大**，0.2.7 起
+#     单列 io_zero_write_bytes，不再混进元数据。
 #   · 挂在 ravenfs 上的 swapfile 激活后，swap I/O 直接走块层（swap_activate
 #     已把文件 extents 交给 swap 子系统），**完全绕过 ravenfs 的写路径**，
 #     op/io 两个计数器都看不到它，只有 /proc/diskstats 能看到。
@@ -17,13 +22,15 @@
 #
 # 数据源（均为 0444，普通用户可读）：
 #   /proc/diskstats                 设备层累计写入扇区（TBW 主口径）
-#   /proc/fs/ravenfs/<s_id>/stats   op_write_bytes / io_write_bytes / io_write_ops …
+#   /proc/fs/ravenfs/<s_id>/stats   op_write_bytes / io_write_bytes / io_data_write_bytes /
+#                                   io_zero_write_bytes / io_flush_ops / al_idp_snap_blocks
 #   /proc/vmstat                    pswpout（换出页数 → swap 写入字节）
 #   /proc/swaps                     识别 swapfile 是否落在本挂载点
 #
-# 记账模型（窗口 Δ）：
-#   设备层 = ravenfs用户(write syscall) + ravenfs元数据(io + fr快照)
-#          + swap写出 + 未归属(mmap 回写 / 其他写入者 / 块层开销)
+# 记账模型（窗口 Δ，0.2.7 三分账）：
+#   设备层 = 数据块(io_data) + 零填(io_zero) + 元数据(io_write + fr快照)
+#          + swap写出 + 未归属(其他写入者 / 块层开销)
+#   op_write_bytes 单独作为「载荷」参考列，用于算 syscall→设备 的放大比。
 #
 # 用法：
 #   ./rfs_tbw.sh [选项] [挂载点]
@@ -328,8 +335,12 @@ summary() {
 		note "  swap 写出       : $(fmt_size "$sw")   ${pct_swap}   (pswpout × ${PAGE_SIZE})"
 		note "  未归属          : $(fmt_size "$resid")   ${pct_resid}   (其他写入者 / 块层开销 / mmap 分流差)"
 		note "  用户载荷(参考)  : $(fmt_size "$user")   ${pct_user}   (op_write_bytes，syscall 口径)"
+		if [ "$data" -gt 0 ]; then
+			note "  元数据 / 数据块 : $(awk -v m="$meta" -v d="$data" 'BEGIN { printf "%.2f%%", m * 100 / d }')   （元数据优化盯这个）"
+			note "  零填 / 数据块   : $(awk -v z="$zero" -v d="$data" 'BEGIN { printf "%.2f%%", z * 100 / d }')"
+		fi
 		if [ "$user" -gt 0 ]; then
-			note "元数据 / 用户写   : $(awk -v m="$meta" -v u="$user" 'BEGIN { printf "%.1f%%", m * 100 / u }')"
+			note "  数据块 / 载荷   : $(awk -v d="$data" -v u="$user" 'BEGIN { printf "%.2f%%", d * 100 / u }')   （<100% = 缓存合并/截断）"
 		fi
 	else
 		note "数据块提交累计    : $(fmt_size "$data")  (io_data_write_bytes)"
