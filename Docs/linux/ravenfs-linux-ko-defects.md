@@ -1,6 +1,6 @@
 # RavenFS Linux KO · 缺陷名单（Defects）
 
-> 2026-09-29 · Raven（2026-09-30 修订：D-2 部分落地 / D-9 修复；**2026-10-01 修订：去版本化 + 并入 D-10**；**2026-10-04 修订：新增 D-11 / D-12；D-10 修复落地**；**2026-10-05 修订：D-12 修复落地 + 新增 D-13（名字堆粒度灾难，含审计统计面铁证）**；**2026-10-06 修订：新增 D-14（分配器 hard_alloc「尾挖」方向契约：令锚定与叶内四形态融合永久空转，含真盘 trace 铁证）；D-14 修复落地（ko + god 同步「尾挖」→「头挖」）**；**2026-10-13 修订：新增 D-15（block 位图 checkpoint 全量写回 → 按脏写；即 D-2「30s 全量回写」遗留的具体化）**；**2026-10-13 修订（二）：新增 D-16（mdata 脏行回写触发缺口：KO 无「最后引用释放即回写」，且 TTL reap 丢弃 god 的「脏原地回写」→ 脏行仅靠 60s 周期 aging；god 真值为 ~2s）**；**2026-10-15 修订：D-15 部分落地（分片脏标志 + TTL 同步按脏写回，非全量；`al_checkpoint_blocks` 语义改记脏块数；TTL 心跳日志 `pr_info`→`pr_debug`，不再淹没 dmesg）**；**2026-10-17 修订：新增 D-17（新 inode 属主/gid 取父目录而非创建者：create/mkdir/mknod/symlink/tmpfile 全部受影响；VM 冒烟实测暴露）**；**2026-10-17 修订（二）：D-17 修复代码落地——五条创建路径统一 `inode_init_owner(idmap)` + 盘记录同步，`create/mkdir/mknod` 改为「先定 owner 再插名字」；VM owner 矩阵 13/13 通过（sticky/SGID/反向/卸载重挂/default ACL），audit bad_total=0；idmapped mount 因 FS 未声明 `FS_ALLOW_IDMAP` 暂不适用**；**2026-10-23 修订：D-4 落地——`->open` 置 `FMODE_CAN_ODIRECT` + 读写自路由 `iomap_dio_rw`（不走 legacy `a_ops->direct_IO`，避免 ki_pos 2×）；写向 4K 对齐（`IOMAP_DIO_FSBLOCK_ALIGNED`）+ `IOMAP_DIO_FORCE_WAIT` + `-ENOTBLK` 回退 buffered；`iomap.c` 移除 `IOMAP_DIRECT → -EOPNOTSUPP`，`dops->end_io` 收口成功提交/失败回滚（前像 inline/direct 才还原结构），失败写新洞 run 零填；`ravenfs_inode_cache` usercopy 白名单扩到 `inline_data`**）
+> 2026-09-29 · Raven（2026-09-30 修订：D-2 部分落地 / D-9 修复；**2026-10-01 修订：去版本化 + 并入 D-10**；**2026-10-04 修订：新增 D-11 / D-12；D-10 修复落地**；**2026-10-05 修订：D-12 修复落地 + 新增 D-13（名字堆粒度灾难，含审计统计面铁证）**；**2026-10-06 修订：新增 D-14（分配器 hard_alloc「尾挖」方向契约：令锚定与叶内四形态融合永久空转，含真盘 trace 铁证）；D-14 修复落地（ko + god 同步「尾挖」→「头挖」）**；**2026-10-13 修订：新增 D-15（block 位图 checkpoint 全量写回 → 按脏写；即 D-2「30s 全量回写」遗留的具体化）**；**2026-10-13 修订（二）：新增 D-16（mdata 脏行回写触发缺口：KO 无「最后引用释放即回写」，且 TTL reap 丢弃 god 的「脏原地回写」→ 脏行仅靠 60s 周期 aging；god 真值为 ~2s）**；**2026-10-15 修订：D-15 部分落地（分片脏标志 + TTL 同步按脏写回，非全量；`al_checkpoint_blocks` 语义改记脏块数；TTL 心跳日志 `pr_info`→`pr_debug`，不再淹没 dmesg）**；**2026-10-17 修订：新增 D-17（新 inode 属主/gid 取父目录而非创建者：create/mkdir/mknod/symlink/tmpfile 全部受影响；VM 冒烟实测暴露）**；**2026-10-17 修订（二）：D-17 修复代码落地——五条创建路径统一 `inode_init_owner(idmap)` + 盘记录同步，`create/mkdir/mknod` 改为「先定 owner 再插名字」；VM owner 矩阵 13/13 通过（sticky/SGID/反向/卸载重挂/default ACL），audit bad_total=0；idmapped mount 因 FS 未声明 `FS_ALLOW_IDMAP` 暂不适用**；**2026-10-23 修订：D-4 落地——`->open` 置 `FMODE_CAN_ODIRECT` + 读写自路由 `iomap_dio_rw`（不走 legacy `a_ops->direct_IO`，避免 ki_pos 2×）；写向 4K 对齐（`IOMAP_DIO_FSBLOCK_ALIGNED`）+ `IOMAP_DIO_FORCE_WAIT` + `-ENOTBLK` 回退 buffered；`iomap.c` 移除 `IOMAP_DIRECT → -EOPNOTSUPP`，`dops->end_io` 收口成功提交/失败回滚（前像 inline/direct 才还原结构），失败写新洞 run 零填；`ravenfs_inode_cache` usercopy 白名单扩到 `inline_data`**）；**2026-11-14 修订（三）：新增 D-18（inode 数据面 dump「计数→拷贝」TOCTOU：fr / extent 快照跨锁，集合在两次取锁之间增长 → `-ENOSPC` 被翻成 `-EIO` → 整轮 flush 中止；BBDB KVM 验收时暴露，**pre-existing，HEAD 同复现**；同日由 `bedc791` 修复，VM 10×45 s 复验通过；详细复现与取证归档为 `Docs/linux/ravenfs-inode-plane-dump-toctou.md`）**
 > **定位**：本文件是 **linux-ko 的缺陷总名单**（跨版本累积），**不按版本归类**。
 > **口径（2026-10-01 定，用户裁定）**：缺陷的组织轴是「**当前处理状态**」，**不是版本**。缺陷真正关心的是「**现在处理到哪一步**」；版本号只作「首次暴露 / 修复落点」的**附注**，不作分类依据。
 > **为何去版本化**：有些缺陷是**设计期就被忽视的点**——把它归到 0.1.0 / 0.1.1 / 0.1.2 **都是错的**（例：D-10，`i_ino` 契约从第一天起就不存在）。故本名单**不设版本归属**。
@@ -30,6 +30,7 @@
 | **D-15** | **block 位图 checkpoint 全量写回：无按脏写，每周期重写 58 MiB / 14,905 块 + 逐块 `sync_dirty_buffer`** | 写放大 / 抖动（元数据回写策略） | 低-中（NVMe 为毛毛雨；对耐久 + 抖动仍值得） | **部分落地（2026-10-15：ko 分片脏标志 + TTL 同步按脏写回；`al_checkpoint_blocks` 改记脏块数。遗留：逐块 `sync_dirty_buffer` 未改批量提交）** |
 | **D-16** | **mdata 脏行回写触发缺口：KO 无「最后引用释放即回写」；TTL reap 主动排除脏行 → 脏行仅靠 60s 周期 aging 落盘（god 真值：TTL 淘汰时原地回写，~2s）** | 回写策略（**触发时机**）/ 移植降级（god→ko 丢行为） | 中（崩溃丢窗 60s vs god 2s + 脏行内存滞留） | **未做（待办）；注释与实现相反（`cache_ttl.c:9` / `mdata_cache.c:401`）** |
 | **D-17** | **新 inode 属主/gid 取父目录而非创建者：`create/mkdir/mknod/symlink/tmpfile` 全部把 `dir->i_uid/gid` 复制进盘记录 → 非 root 在 root-owned 可写目录中创建的文件变成 root:root** | 权限/属主语义（POSIX 契约 + 安全完整性）/ 移植遗漏 | **高**（跨用户属主错置 + 后续写/utimens EACCES + quota/ACL/idmap 失真） | **已修（2026-10-17，VM owner 矩阵 13/13 通过；idmapped mount 暂不适用）** |
+| **D-18** | **inode 数据面 dump「计数→拷贝」TOCTOU：fr / extent 快照跨锁 → `-ENOSPC` 翻成 `-EIO` → 整轮 flush 中止** | 并发正确性（元数据回写）/ 既有缺陷 | 中-高（高频 churn 下周期性丢整轮落盘 + 审计大面积不一致） | **已修（2026-11-14，`bedc791`；VM 10×45 s 复验通过；BBDB / fr 惰性写回两轮回归未复现）** |
 
 > **四类性质，勿混**：**D-1~D-3 = “发布落后 mainline”**（mainline 已有修复，未进包）；**D-4 = “有意留白 / 能力缺口”**（非发布落后；**2026-10-23 已闭合**）；**D-5 = 移植降级**（god 有完整实现，ko 移植时丢掉）；**D-6~D-8 = ko 实现/分配器层缺口**（D-6/7 迁移与持久化，D-8 为元数据/数据分配器耦合）；**D-9 = 两版共有的接口缺口**（发布版与 mainline 都缺，**非“发布落后”**）；**D-10 = 契约缺失（设计级 ABI）+ AI 协作事故**——与全部实现级缺陷**不同类**：不是“实现没跟上”，是“**该契约从第一天起就没被定义过**”。
 > D-1 与 D-2 有交集（D-2 的 CHUNK 后端需要 D-1 的计数器做 A/B 判据，见 counters 设计 §3.F）。
@@ -40,6 +41,7 @@
 > **D-15 为元数据回写策略类（写放大/抖动），是 D-2 遗留的具体化**：D-2 的「30s 全量回写」在 **block 位图 checkpoint 路径**上就是「每周期全量重写 58 MiB / 14,905 块 + 逐块 `sync_dirty_buffer`」；**且与 D-2 内部不一致**——god v2 CHUNK 已按脏写，KO checkpoint 仍全量。**非正确性缺陷**；修复 = 按脏写 + 批量提交（见该节）。与 **D-1/D-11 的计数器面耦合**（`al_checkpoint_blocks` 改记脏块数即判据）。
 > **D-16 为回写「触发时机」类，与 D-15 同属回写策略但关注点正交**：D-15 管「写多少」（写放大），D-16 管「**什么时候写**」（触发扳机与时延）。**与 D-5 同构**——都是「god 有完整行为、ko 移植时丢掉/改写」（D-5 丢叶内融合；D-16 丢「TTL 淘汰即脏回写」）。**非正确性缺陷**（干净卸载 `flush_all` 仍全量落盘），但把脏行落盘时延从 god 的 ~2s 拉大到 KO 的 ~60s（`wb_age_seconds`），并**与两处自述注释相反**。与 D-2/D-15 共享「回写由谁驱动」的问题域。
 > **D-17 为权限/属主语义类（POSIX 契约 + 实现遗漏）**：与 D-10/D-12 同属**用户态可见语义/契约**家族，但性质是“VFS 标准 `inode_init_owner()` 路径没接”，不是“契约未定义”。它把父目录 owner 当成新 inode owner，导致跨用户属主错置并持久化到盘记录；严重度定为**高**（权限完整性 + quota/ACL/idmap 连带失真）。VM 已实测复现，修复必须覆盖五条创建路径并补 owner 矩阵回归。
+> **D-18 为并发正确性（TOCTOU）类，与 D-15/D-16 同处元数据回写链路但性质正交**：D-15 管「写多少」（写放大），D-16 管「**何时写**」（触发时机），D-18 管「**快照是否自洽**」——条目数计数与内容拷贝分两次取锁，集合在中间变化使容量判断失效，错误再被适配层统一翻成 `-EIO`，放大成「整轮 flush 中止」。**只在并发 churn 下触发**（单线程 / 空闲不可见），故长期被压测当“偶发噪声”；判据上 `al_checkpoint_fail > 0` 比审计差异出现得更早、更稳定。
 
 ---
 
@@ -865,7 +867,59 @@ i_gid_write(inode, r->gid);
 
 ---
 
-## 发布建议（D-1~D-3 的统一出口；D-4~D-17 另论）
+## D-18 inode 数据面 dump「计数→拷贝」TOCTOU：fr / extent 快照跨锁 → `-ENOSPC` 翻成 `-EIO` → 整轮 flush 中止
+
+> 2026-11-14 新增 · **已修（`bedc791`，2026-11-14；VM 10×45 s 复验通过）** · **BBDB KVM 验收时暴露（pre-existing，HEAD 同复现）** · **并发正确性（元数据回写链路）**
+> 详细复现 / 取证 / 复验判据归档：`Docs/linux/ravenfs-inode-plane-dump-toctou.md`（历史归档）。
+
+**现象**：高并发写删 churn + 每秒 checkpoint 下，`al_checkpoint_fail` 偶发增长；
+卸载后 `audit_v20` 出现大面积不一致（`leak` / `btree_bad` / `inode_bad` 混合），
+运行期伴随成片的 `init_acl ino=N failed: -5 (best-effort)`。单线程或空闲负载下不可见。
+
+**根因（代码级）**：`ravenfs_inode_plane_sync()` 两段快照都先 `*_count()` 取条目数、
+按该数 `kmalloc`，再调 `dump_*()` 拷贝：
+
+```c
+fn = rfs_inode_plane_fr_count(p);      /* 读锁 → 计数 → 放锁 */
+fa = kmalloc(fn * sizeof(*fa));
+if (rfs_inode_plane_dump_fr(p, fa, fn)) {   /* 再取读锁 → 重新计数 cnt */
+        kfree(fa);
+        return -EIO;                        /* 任何非 0 一律翻成 -EIO */
+}
+```
+
+并发 `inode_free` / grow 在两次取锁之间改变集合 → `cap < cnt` → `dump_fr` 返回
+`-ENOSPC` → 被适配层统一翻成 `-EIO` → **flush 在写 mdata / 位图 / SB 之前整轮中止**。
+`dump_extents` / `extent_count` 同一形状。`flush_lock` 只串行化 flush 自身，
+inode 的 alloc/free 不取它，因此挡不住。
+
+**判据（比审计更早、更稳）**：`al_checkpoint_fail > 0`；`dmesg` 必须 `dmesg -w`
+流式抓——失败后上千条 `init_acl -5` 会把环形缓冲刷掉，事后 `grep` 抓不到。
+
+**修复（`bedc791`）**：
+- `rfs_inode_plane_dump_extents()` / `dump_fr()` 增加 `*out_need`：在**同一把读锁内**
+  报告实时条目数（`cap < cnt` 仍返回 `-ENOSPC`，但 `*out_need = cnt`；成功时
+  `*out_need` = 实际拷贝数；`cap==0` 允许 `out==NULL`）。
+- 适配层新增 `rfs_inode_plane_snapshot_extents()` / `snapshot_fr()`：先 `count` 作容量
+  提示，`-ENOSPC` 时按锁内 `need` 扩容重试（`need` 严格增大 → 必然收敛）；成功返回
+  的缓冲区就是锁内快照，不存在「计数与内容跨锁」窗口。
+- `ravenfs_inode_plane_sync()` 与 `ravenfs_inode_plane_compact()` 两个调用点统一改用快照；
+  `-ENOSPC` 不再逃逸成 `-EIO`。
+- `rfs_inode_plane` 仍保持平台中立、零分配（临时缓冲只在 Linux 适配层）。
+
+**验证**：用户态 `test_inode_data_plane` 37 PASS（修复批次）→ 58 PASS（后续 P0-A 批次）、
+`test_allocator_router` 209 → 220、`stress_allocator_router` 669、MT TSan 0 报告；
+VM 10 轮 × 45 s：全部 `al_checkpoint_fail=0`、无 `inode plane sync 失败`、
+金数据 md5 10/10 MATCH，审计仅既有 `inode_bad=1` 噪声。取证补丁（仅 guest 构建）
+实测抓到 `DBGIP fr retry cap=11 need=12` / `cap=14 need=24` 等重试路径——竞态真实
+被触发，但不再中止 flush。后续 BBDB（`2da48ae`）与 fr 惰性写回（`ae05472`）两轮 VM
+回归均未复现。
+
+**影响面**：仅错误路径与时延，不改盘格式、不改 ABI → 随下版 `pkgver` 升号即可。
+
+---
+
+## 发布建议（D-1~D-3 的统一出口；D-4~D-18 另论）
 
 D-1~D-3 的共同点是：**mainline 已有部分/全部修复，但都没进发布包**。因此：
 
@@ -886,5 +940,7 @@ D-1~D-3 的共同点是：**mainline 已有部分/全部修复，但都没进发
 15. **D-15（元数据回写策略；写放大 + 抖动）— 部分落地（2026-10-15）**：ko 已把 checkpoint block 位图回写由**全量**改**按脏写**——block 片 alloc/free 置**片内隐状态 `rfs_slice.dirty`**（变更点与 `free_count` 同函数同锁；出口 `rfs_slice_dirty_take` / `rfs_allocator_block_dirty_take`），checkpoint 只重建/写回「自上次落盘以来变过」的片（待写片集合按调用本地化）；`al_checkpoint_blocks` 改记**脏块数**；TTL 心跳 `pr_info`→`pr_debug`。**附带**：`ravenfs_allocator_flush` 加 `flush_lock` 串行化（修并发 `sync_fs`/`fsync`/TTL 的 SB crc 自撞 → force_shutdown）。VM A/B 已证（OLD 256/ckpt vs NEW 48–112/ckpt）+ 并发压测无 BUG、audit 全绿。**遗留**：① 逐块 `sync_dirty_buffer` 未改「批量 mark + 一次 flush」（正交第二刀）；② god 侧对齐未动；③ 「写脏块后写 SB generation」未引入（沿用现有 SB 写序）。行为级 → 升 `pkgver`。与 **D-2** 的「30s 全量回写」同源（本条为其 **block 位图路径**的具体化）。
 16. **D-16（mdata 脏行回写**触发时机**；移植降级）— 未做（待办）**：KO 脏行**无「最后引用释放即回写」**（`ravenfs_mdata_put` 只减引用），且 TTL reap **主动排除脏行**（`mdata_cache.c:429` 的 `!(flags&DIRTY)`）→ 脏行落盘**唯一**靠 60s 周期 aging，滞留最长 ~64s；god 真值则是「**TTL 淘汰即原地回写**」（`mdp_ctrl_reap_one`，~2s）。**修复二选一**：**(a) 取**——恢复 god 语义（reap 允许选脏行、接管后**锁外** copy-out 回写 + 释放），TTL 淘汰即唯一脏回写路径；**(b)** 保留现分工则须订正 `cache_ttl.c:9` / `mdata_cache.c:401` 两处相反注释 + 下调 `wb_age_seconds`(60s) 至接近 TTL + 把「无 last-put 回写」记为有意决策。**共同前置**：回写现于**分片写锁内**做同步块 I/O（`mdata_cache.c:339-358`），与 `:9` 自述「锁外 I/O」相悖，走 (a) 必须先锁外化（补 `ROW_EVICTING` 接管窗口）。**判据**：冷脏行落盘时延收敛到 TTL 量级（或收敛后的 `wb_age`）、崩溃丢窗有界、`md_reap`/`md_node_wb` 体现「脏经 reap 落盘」、`audit` 全绿、注释与实现一致。行为级 → 升 `pkgver`。与 D-5 同族（ko 丢 god 行为）、与 D-2/D-15 同属回写策略族（本条管「**何时写**」）。
 17. **D-17（新 inode 属主/gid 语义；权限完整性）— 已修（2026-10-17，VM 验收通过）**：三条创建路径把父目录 `dir->i_uid/gid` 直接写入新 inode 盘记录（修复前 `dentry.c:134-135/355-356/859-860`），`ravenfs_read_inode()` 再原样装入 VFS inode（`super.c:552-553`）→ 非 root 在 root-owned 0777/1777 目录中创建的文件变成 `root:root`，随后 write/utimens 被 `EACCES`；反向亦成立（root 在用户目录创建 → 用户 owner）。**修复（已落地）**：五条创建路径（`create/mkdir/mknod/symlink/tmpfile`）统一收口到 `rfs_init_inode_owner()`（内部 `inode_init_owner(idmap, inode, dir, mode)`），在 `d_instantiate()` 前把 `i_uid/i_gid/i_mode` 同步回盘记录并标脏；`create/mkdir/mknod` 改为先 `iget` 定 owner 再插名字（消除过渡态），`idmap` 从 VFS 回调直传，`rfs_new_inode_record()` 不再承担 owner 语义；顺序为 owner→`ravenfs_init_acl()` 的 umask/default ACL→mode 回写。**验收（VM，2026-10-17）**：owner 矩阵 13/13 PASS（五条 syscall / sticky 删除 / 后续 write+utimens+chmod / SGID 文件+子目录 / 反向 root 创建）；卸载重挂 owner 保持；default ACL 继承正确；`audit_v20 bad_total=0`；dmesg 无崩坏。证据：`linux/vm/test-runs/20261017-174135-d17-owner/summary.md`。**不适用**：idmapped mount（`ravenfs_fs_type` 仅 `FS_REQUIRES_DEV`，未声明 `FS_ALLOW_IDMAP`）。**存量盘**：错误 owner 已持久化，需评估是否提供离线修正工具。行为级 + 用户态可见语义变更 → 已升 `pkgver=0.2.2`。与 **D-10/D-12** 同属对外契约/用户态可见语义家族；VM 初证见 `linux/vm/test-runs/20261017-164157-mdata-ioctl/summary.md` §5.1。
+
+18. **D-18（并发正确性；已修 `bedc791`）**：`dump_extents` / `dump_fr` 增加 `*out_need`，在**同一把读锁内**报告实时条目数；适配层 `rfs_inode_plane_snapshot_{extents,fr}()` 按 `need` 扩容重试（`need` 严格增大 → 收敛），成功缓冲即锁内快照；`-ENOSPC` 不再逃逸成 `-EIO`。**验收**：VM 10×45 s `d15-stress` 全部 `al_checkpoint_fail=0`、无 `inode plane sync 失败`、金数据 MATCH；取证补丁实测抓到重试路径（竞态真实触发但不再中止 flush）。**不改变盘格式，只是错误路径修复** → 随下版 `pkgver` 升号。
 
 > 备注：D-1 的设计真值文档已随 linux-ko 工作文档退役（`0860fad`），需要时从 git 取回：`git show a358cc0:Docs/linux/ravenfs-linux-ko-sb-counters-design.md`。

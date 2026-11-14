@@ -1,10 +1,14 @@
-# 缺陷记录：inode 数据面 fr / extent dump 的「计数→拷贝」TOCTOU
+# 缺陷记录（历史归档 · D-18）：inode 数据面 fr / extent dump 的「计数→拷贝」TOCTOU
 
-> 2026-11-14 · 状态：**已定位、VM 可复现、已修复（见 §12）**
-> 复现与修复分属两个会话：§1–§11 是复现会话的原始记录，未回改；
-> §12 是修复会话的落地与复验。
-> 发现场景：BBDB 位图写回优化的 KVM 验收（`Docs/runtime_tech/fr_writeback_optimization_draft.md` §9.1）。
-> 结论先行：**这是既有缺陷，HEAD 同样复现，与 BBDB 无关。**
+> **状态：已修复（2026-11-14）。本文为历史归档——冻结，不再按现行代码维护。**
+> - 修复提交：`bedc791`（`linux/inode_data_plane: 修复 dump_fr/dump_extents 「计数→拷贝」TOCTOU`）
+> - 复验：同 VM 同盘 `d15-stress` 45 s × 10 轮全部 `al_checkpoint_fail=0`、无
+>   `inode plane sync 失败`、金数据 md5 10/10 MATCH（§12.3）；随后 BBDB（`2da48ae`）
+>   与 fr 惰性写回（`ae05472`）两轮 VM 回归均未复现（§12.4）。
+> - 台账编号：**D-18**（见 `ravenfs-linux-ko-defects.md`）。
+> - 发现场景：BBDB 位图写回优化的 KVM 验收（`Docs/runtime_tech/fr_writeback_optimization_draft.md` §9.1）。
+> - 分工：§1–§11 是**复现会话**的原始记录（未回改，保住当时视角）；§12 是**修复会话**的落地与复验。
+> - 结论先行：**这是既有缺陷，HEAD 同样复现，与 BBDB 无关。**
 
 ---
 

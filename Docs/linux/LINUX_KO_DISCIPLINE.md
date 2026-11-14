@@ -116,6 +116,7 @@ guest VM 压力测试   ← 无损试验场（fsx / fsstress / audit / 自研 ch
 | `COST-AUDIT-DISCIPLINE.md`（工作区） | 成本审计（全 agent 日常） | 上位，全局 |
 | `../DISCIPLINE.md`（项目） | AI 协作 / 思维对齐（拒绝 token 压缩等） | 上位，项目级 |
 | **本文件** | **linux-ko 子项目局部**（三层约束 / 小步快跑 / 上线闸门 / 本子项目红线） | 局部，linux 端 |
+| `ravenfs-linux-ko-defects.md` | linux-ko 缺陷总名单（D-1~D-18） | 台账；编号真值源（历史归档口径） |
 | `imgs/kernel/Docs/KERNEL_DISCIPLINE.md`（内核项目快照） | SparrowOS 内核工程纪律 | 平级（另一子项目/项目；真值在内核项目仓） |
 
 ---
@@ -128,8 +129,14 @@ guest VM 压力测试   ← 无损试验场（fsx / fsstress / audit / 自研 ch
 2. **真值源单一化**：
    - 盘布局 → 只指 `Docs/disk_layout_v2.0.md`（v1.x 布局文档已删，git 历史可取回）；
    - 计数器 → 只指 `include/linux/ravenfs.h` + `linux/super.c` 的两张名字表；
-   - 模块参数 / 挂载选项 / 观测出口 → 只指 `ravenfs-linux-ko-runtime-knobs.md`。
+   - 模块参数 / 挂载选项 / 观测出口 → 只指 `ravenfs-linux-ko-runtime-knobs.md`；
+   - **缺陷台账 / `D-*` 编号 → 只指 `ravenfs-linux-ko-defects.md`**（本文件只保留指针，不重复维护条目）。
 3. **数字可复核**：涉及字段数、参数默认值的文档必须给出一条机械核对命令（范例见 `ravenfs-linux-ko-runtime-knobs.md` §5）。
 4. **删/改名同步**：删除或改名源文件/文档时，**同一 commit** 内修完全部引用（`git grep <old>` 归零才算完）。
 5. **验收尺换代同步**：`audit_v1.2` → `audit_v13` → `audit_v20` 这类工具换代，纪律与工作文档同批更新，不得留旧名。
 6. **版本绑定的行为文档**：计数器/ABI 一类文档的文件名保留 `pkgver`。**绑定当前包版本的，随该版本维护**（按包内源码核准，如 v0.2.5 即对 `linux/pkg/ravenfs-dkms/usr/src/ravenfs-0.2.5/`）；**包版本升级后该文档冻结为历史参考**，另立新版本文件，旧文只登记差异。
+7. **最新缺陷编号（D-18）**：inode 数据面 dump「计数→拷贝」TOCTOU（fr / extent 快照跨锁
+   → `-ENOSPC` 翻成 `-EIO` → 整轮 flush 中止）——**已修 `bedc791`**，VM 10×45 s 复验通过。
+   台账条目见 `ravenfs-linux-ko-defects.md` D-18；复现与取证细节归档在
+   `ravenfs-inode-plane-dump-toctou.md`（历史归档，冻结）。新增缺陷一律在台账追加，
+   本文件只留指针。
