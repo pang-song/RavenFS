@@ -14,7 +14,8 @@
  *   [B] 差分测试：另写「朴素参考实现」（有序区间数组 + 线性扫）同步跑同一随机
  *         操作序列，逐操作对拍片的返回值与效果（多种子，总操作数 ≫ 2e5）。
  *   [C] 不变量：主/从双树 rfs_rb_check；从 ⊆ 主（指针同一性）；主树两两不重叠、
- *         base 升序；元素池 live == 区间节点数；运行结束时 allocs==frees、live==0。
+ *         base 升序；元素池 live == 区间节点数 + 1（片级 BBDB）；运行结束时
+ *         allocs==frees、live==0。
  *   [D] 对抗/边界：free_interval 重叠 → -EEXIST 且树不动；融合四态；对齐贴不到；
  *         片首/片尾半开；len==0 退化；越界 -EINVAL；alloc_hard best-fit+头部上挖
  *         （god 单测同款：10→506；align 2^3 8→552 拆 [540,12)+[560,4)）；soft_alloc
@@ -733,8 +734,9 @@ static void check_invariants(const char *tag)
 	      "inv: free_count == ref.free_count");
 	CHECK(rfs_slice_free_count(&g_s) == led_free_bits(),
 	      "inv: free_count == ledger free bits");
-	CHECK((g_el.allocs - g_el.frees) == (u64)g_ref.n,
-	      "inv: element-pool live == interval count");
+	/* 元素池现在也承载片级 BBDB（enable 取 / shutdown 还）→ live = 区间数 + 1 */
+	CHECK((g_el.allocs - g_el.frees) == (u64)g_ref.n + 1,
+	      "inv: element-pool live == interval count + BBDB");
 	CHECK(g_rl.live == 0, "inv: run-list pool live == 0 at checkpoint");
 }
 
@@ -1420,6 +1422,7 @@ static void stress_seed(u64 seed, u64 nbits, long ops)
 	g_rng = seed * 0x9E3779B97F4A7C15ULL + 0x1234567ULL;
 	bits = bits_new(nbits);
 	randomize_bitmap(bits, nbits);
+	teardown();			/* 清掉上一段测试遗留（含 BBDB），slice_zero 不负责释放 */
 	slice_zero(&g_s);
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.slice_base = bits;

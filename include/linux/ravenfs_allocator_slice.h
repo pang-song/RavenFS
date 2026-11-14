@@ -56,6 +56,14 @@ extern "C" {
 
 /* ══════════════════════════ 区间元素 ══════════════════════════ */
 
+/* BBDB（bitmap-block dirty bitmap）粒度：**1 个 FS block 对应的位图块**。
+ * RAVENFS_BLOCK_SIZE(4096) × 8 = 32768 位，与盘上位图块严格一一对应，无变化余地。
+ * 片基址恒为该值倍数（见 router setup_group），故位图块绝不跨片。*/
+#define RFS_IV_BBDB_SHIFT	15ULL
+#define RFS_IV_BBDB_BITS	(1ULL << RFS_IV_BBDB_SHIFT)
+/* BBDB 缓存行对齐字节数：4K 块的脏位图 ≤ 59 B，对齐后一片一行，避免相邻片伪共享。*/
+#define RFS_IV_BBDB_ALIGN	64ULL
+
 /* 一个自由区间：双挂主 / 从两棵侵入树（同一对象两个钩子 → 从 ⊆ 主）。*/
 struct rfs_interval {
 	struct rfs_rb_node	by_pos;		/* 主树钩子（严格区间序）*/
@@ -66,10 +74,13 @@ struct rfs_interval {
 
 /* ══════════════════════════ 元素池分配回调 ══════════════════════════ */
 
-/* ko 把 god `std::set` 的内部分配外抛。轮子内零直接分配。*/
+/* ko 把 god `std::set` 的内部分配外抛。轮子内零直接分配。
+ * 用途**已扩展**（2026-11-14 设计方裁定）：除区间节点外，还承载片级固定元数据
+ * （BBDB，enable 取 / shutdown 还）。BBDB 对齐由片内「多要 63B + 手工 align64」实现，
+ * 不改变本回调签名；归还时传 `bbdb_raw`（原始指针），不是对齐后的 bbdb。*/
 struct rfs_slice_alloc {
-	void	*(*alloc)(void *ctx, u64 size);	/* 取区间节点；失败返 NULL */
-	void	 (*free)(void *ctx, void *p);	/* 还区间节点 */
+	void	*(*alloc)(void *ctx, u64 size);	/* 取区间节点 / BBDB；失败返 NULL */
+	void	 (*free)(void *ctx, void *p);	/* 还区间节点 / BBDB 原始指针 */
 	void	 *ctx;				/* 宿主上下文（可 NULL）*/
 };
 
@@ -97,6 +108,13 @@ struct rfs_slice {
 	u64			last_finish_hint;/* 分配游标（只进不退）*/
 	u64			free_count;	/* 空闲位数（增量维护）*/
 	bool			dirty;		/* D-15 片内隐状态：自上次落盘以来空闲区间集已变 */
+	/* BBDB：位图块级脏粒度（D-15 第二刀）。`dirty` 是总开关，BBDB 精确到块。
+	 * 不变式：dirty == false 时 BBDB 必全零；mark 同置两者；drain 扫完清 dirty。
+	 * 内存由 enable 从元素池分配（多要 RFS_IV_BBDB_ALIGN-1 字节手工对齐），
+	 * shutdown 归还 bbdb_raw；与 `struct rfs_slice` 数组分开分配以免相邻片伪共享。*/
+	unsigned long		*bbdb;		/* RFS_IV_BBDB_ALIGN 对齐的脏位图 */
+	void			*bbdb_raw;	/* 池分配原始指针（free 用；bbdb ≥ bbdb_raw）*/
+	u32			 bbdb_entries;	/* 本片位图块数 = ceil(slice_bitscount / 32768) */
 	rfs_mutex_t		lock;		/* 片锁（可睡）；调用方持有 */
 };
 
@@ -121,6 +139,21 @@ u64	rfs_slice_free_count(const struct rfs_slice *self);
  *   逐接口枚举 / 注入钩子。清标志在**重建之前**取（见 FS 侧 checkpoint）：期间并发
  *   变更会重新置位 → 下轮再写，绝不丢更新。*/
 bool	rfs_slice_dirty_take(struct rfs_slice *self);
+
+/* bbdb_mark：把全局位区间 [g0, g1) 覆盖的位图块标脏（持片锁）。
+ * 与 `dirty = true` 同点调用；索引 = (g - in_global_base_idx) >> RFS_IV_BBDB_SHIFT，
+ * 越界部分自动夹到本片。融合（free_interval）只需标 [base, base+len)：邻居位本就为 0，
+ * 值不变。*/
+void	rfs_slice_bbdb_mark(struct rfs_slice *self, u64 g0, u64 g1);
+
+/* bbdb_drain：一次持锁把本片**全部**脏位图块下标（相对本片，0..bbdb_entries-1）
+ * 写入 out[cap]，读-改-清。返回写入个数（≤ cap；cap 应 ≥ bbdb_entries）。
+ * `*whole`（可 NULL）置 true 表示「dirty 为真但 BBDB 无位」——有新变更点只置了
+ * dirty 而漏标 BBDB，调用方应整片写兜底。
+ * **顺序硬纪律**：必须在 dump / 重建之前调用；先清后重建，期间并发变更会重新
+ * 标脏、下轮补写，绝不丢更新。扫完全部位后清 `dirty`。*/
+u32	rfs_slice_bbdb_drain(struct rfs_slice *self, u32 *out, u32 cap,
+			     bool *whole);
 
 /* alloc_hard：best-fit（从树 len≥bitscount 最小者）+ 头部上挖，不部分分配。*/
 int	rfs_slice_alloc_hard(struct rfs_slice *self, u8 align_log2, u64 bitscount,

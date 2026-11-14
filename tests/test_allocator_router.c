@@ -695,6 +695,56 @@ static void test_shutdown_drain(void)
 	raw_free(&i);
 }
 
+/* ══════════════════════════ 8. BBDB drain（块级脏）══════════════════════════ */
+static void test_block_bbdb(void)
+{
+	struct raw b, i;
+	struct rfs_slices_cfg cfg;
+	struct rfs_allocator a;
+	u32 hits[8];
+	bool whole = true;
+	u64 rest;
+
+	puts("[8] BBDB drain：块级脏 / 取净 / 片隔离 / 门闸");
+
+	raw_init(&b, BITS);
+	raw_init(&i, BITS);
+	raw_clear(&b, 0, BITS);		/* block 全空闲 */
+	make_cfg(&cfg, &b, &i, 4);
+	CHECK(rfs_allocator_init(&a, &cfg) == 0, "bbdb: ctor ok");
+
+	CHECK(rfs_allocator_block_bbdb_drain(&a, 0, hits, 8, &whole) == 0 &&
+	      !whole, "bbdb: clean after init");
+
+	/* 1 片 = 1 个位图块（BITS = 4×32768）：动 slice1 → 只有 slice1 脏 */
+	rest = 0;
+	CHECK(rfs_allocator_block_occupy_soft(&a, MSB + 5, 1, &rest) == 0,
+	      "bbdb: occupy slice1 ok");
+	CHECK(rfs_allocator_block_bbdb_drain(&a, 1, hits, 8, &whole) == 1 &&
+	      hits[0] == 0, "bbdb: slice1 blk0 marked");
+	CHECK(rfs_allocator_block_bbdb_drain(&a, 0, hits, 8, &whole) == 0,
+	      "bbdb: slice0 clean（片隔离）");
+	CHECK(rfs_allocator_block_bbdb_drain(&a, 1, hits, 8, &whole) == 0,
+	      "bbdb: drain clears");
+
+	/* free 也标脏 */
+	CHECK(rfs_allocator_block_free(&a, MSB + 5, 1) == 0, "bbdb: free ok");
+	CHECK(rfs_allocator_block_bbdb_drain(&a, 1, hits, 8, &whole) == 1 &&
+	      hits[0] == 0, "bbdb: free marks slice1");
+
+	/* 门闸 / 越界 */
+	CHECK(rfs_allocator_block_bbdb_drain(&a, 4, hits, 8, &whole) == 0,
+	      "bbdb: OOB slice -> 0");
+	CHECK(rfs_allocator_block_bbdb_drain(NULL, 0, hits, 8, &whole) == 0,
+	      "bbdb: NULL self -> 0");
+	CHECK(rfs_allocator_block_bbdb_drain(&a, 0, NULL, 8, &whole) == 0,
+	      "bbdb: NULL out -> 0");
+
+	rfs_allocator_fini(&a);
+	raw_free(&b);
+	raw_free(&i);
+}
+
 int main(void)
 {
 	printf("=== ravenfs_allocator_router smoke tests ===\n");
@@ -706,6 +756,7 @@ int main(void)
 	test_block_free_chains();
 	test_inode();
 	test_dump_slice();
+	test_block_bbdb();
 	test_shutdown_drain();
 
 	printf("--- pool: allocs=%llu frees=%llu live=%llu\n",

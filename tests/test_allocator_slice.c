@@ -550,6 +550,71 @@ int main(void)
 		bits_free(&b2);
 	}
 
+	/* ═══ 10. BBDB：位图块级脏粒度（D-15 第二刀）═══ */
+	puts("[10] BBDB（位图块级脏 / drain / 对齐 / 释放）");
+	{
+		struct rfs_slice s3;
+		struct bits b3;
+		struct rfs_slice_cfg cfg3;
+		const u64 gb = RFS_IV_BBDB_BITS * 2;	/* 片起点 = 2 个位图块（全局坐标）*/
+		const u64 nb3 = RFS_IV_BBDB_BITS * 3;	/* 3 个位图块 → entries=3 */
+		u32 hits[8];
+		bool whole = true;
+		u64 rest;
+
+		slice_zero(&s3);
+		bits_alloc(&b3, nb3);
+		bits_set_free(&b3, 0, nb3);		/* 全空闲 → 单 run */
+		memset(&cfg3, 0, sizeof(cfg3));
+		cfg3.slice_base = b3.mem;
+		cfg3.in_global_base_idx = gb;
+		cfg3.slice_bitscount = nb3;
+		cfg3.alloc = g_pool;
+		CHECK(rfs_slice_enable(&s3, &cfg3) == 0, "bbdb: enable ok");
+		CHECK(s3.bbdb != NULL, "bbdb: allocated");
+		CHECK((((unsigned long)s3.bbdb) & (RFS_IV_BBDB_ALIGN - 1)) == 0,
+		      "bbdb: cacheline aligned");
+		CHECK(s3.bbdb_entries == 3, "bbdb: entries == 3");
+		CHECK(rfs_slice_bbdb_drain(&s3, hits, 8, &whole) == 0 && !whole,
+		      "bbdb: clean after enable");
+
+		/* 跨位图块边界标脏：块 0 + 块 1 */
+		rest = 0;
+		CHECK(rfs_slice_soft_occupy(&s3, gb + RFS_IV_BBDB_BITS - 2, 4,
+					    &rest) == 0, "bbdb: occupy across blk0/1");
+		CHECK(rfs_slice_bbdb_drain(&s3, hits, 8, &whole) == 2 &&
+		      hits[0] == 0 && hits[1] == 1, "bbdb: blk0+blk1 marked");
+		CHECK(rfs_slice_bbdb_drain(&s3, hits, 8, &whole) == 0,
+		      "bbdb: drain clears bits");
+
+		/* 只动块 2：1 个位图块 */
+		rest = 0;
+		CHECK(rfs_slice_soft_occupy(&s3, gb + 2 * RFS_IV_BBDB_BITS + 5, 1,
+					    &rest) == 0, "bbdb: occupy blk2");
+		CHECK(rfs_slice_bbdb_drain(&s3, hits, 8, &whole) == 1 &&
+		      hits[0] == 2, "bbdb: blk2 marked");
+
+		/* free_interval 标脏（块 0）：先占后放 */
+		rest = 0;
+		CHECK(rfs_slice_soft_occupy(&s3, gb + 100, 4, &rest) == 0,
+		      "bbdb: occupy blk0");
+		(void)rfs_slice_bbdb_drain(&s3, hits, 8, &whole);
+		CHECK(rfs_slice_free_interval(&s3, gb + 100, 4) == 0,
+		      "bbdb: free blk0");
+		CHECK(rfs_slice_bbdb_drain(&s3, hits, 8, &whole) == 1 &&
+		      hits[0] == 0, "bbdb: free marks blk0");
+
+		/* re-enable：BBDB 归零（载入盘面 = 基线）*/
+		CHECK(rfs_slice_shutdown(&s3) == 0, "bbdb: shutdown ok");
+		CHECK(s3.bbdb == NULL && s3.bbdb_raw == NULL,
+		      "bbdb: shutdown releases");
+		CHECK(rfs_slice_enable(&s3, &cfg3) == 0, "bbdb: re-enable ok");
+		CHECK(rfs_slice_bbdb_drain(&s3, hits, 8, &whole) == 0 && !whole,
+		      "bbdb: re-enable -> clean");
+		CHECK(rfs_slice_shutdown(&s3) == 0, "bbdb: final shutdown");
+		bits_free(&b3);
+	}
+
 	bits_free(&b);
 
 	/* ═══ 分配账 ═══ */

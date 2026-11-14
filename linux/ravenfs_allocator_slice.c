@@ -112,6 +112,105 @@ static void iv_free_all(struct rfs_slice *self)
 	}
 }
 
+/* ══════════════════════════ BBDB（位图块脏粒度）══════════════════════════
+ * 纯位图操作，不引 linux/bitmap.h（保持 user/kernel 双编无平台分支）。
+ * 调用方持片锁；与 `dirty` 同步维护（mark 置、drain 扫完清）。*/
+
+#define BBDB_BPL	(sizeof(unsigned long) * 8)	/* 每字位数 */
+
+static inline bool bbdb_test(const struct rfs_slice *self, u32 i)
+{
+	return (self->bbdb[i / BBDB_BPL] >> (i % BBDB_BPL)) & 1UL;
+}
+
+/* 释放 BBDB（enable 清底 / 失败回滚 / shutdown 共用）。传原始指针给池。*/
+static void bbdb_release(struct rfs_slice *self)
+{
+	if (self->bbdb_raw && self->alloc.free)
+		self->alloc.free(self->alloc.ctx, self->bbdb_raw);
+	self->bbdb = NULL;
+	self->bbdb_raw = NULL;
+	self->bbdb_entries = 0;
+}
+
+/* 取 BBDB（多要 ALIGN-1 字节后手工对齐；entries 由片长推得，满片 466、末片 459）。*/
+static int bbdb_alloc(struct rfs_slice *self, u64 slice_bitscount)
+{
+	u64 entries = DIV_ROUND_UP_ULL(slice_bitscount, RFS_IV_BBDB_BITS);
+	u64 bytes = DIV_ROUND_UP_ULL(entries, 8);
+	unsigned long addr, mask = (unsigned long)RFS_IV_BBDB_ALIGN - 1UL;
+	void *raw;
+
+	raw = self->alloc.alloc(self->alloc.ctx, bytes + mask);
+	if (!raw)
+		return -ENOMEM;
+	addr = ((unsigned long)raw + mask) & ~mask;
+	self->bbdb = (unsigned long *)addr;
+	self->bbdb_raw = raw;
+	self->bbdb_entries = (u32)entries;
+	memset(self->bbdb, 0, (size_t)bytes);	/* 载入盘面 = 已持久基线 */
+	return 0;
+}
+
+void rfs_slice_bbdb_mark(struct rfs_slice *self, u64 g0, u64 g1)
+{
+	u64 base, end, b, b0, b1;
+
+	if (!self || !self->bbdb || !self->bbdb_entries)
+		return;
+	if (g1 <= g0)
+		return;
+	base = self->in_global_base_idx;
+	end = base + self->slice_bitscount;
+	if (g0 < base)
+		g0 = base;
+	if (g1 > end)
+		g1 = end;
+	if (g1 <= g0)
+		return;
+	/* 位图块下标：片基址恒为 RFS_IV_BBDB_BITS 倍数 ⇒ 起点精确；末块用 g1-1 兜底。*/
+	b0 = (g0 - base) >> RFS_IV_BBDB_SHIFT;
+	b1 = ((g1 - 1) - base) >> RFS_IV_BBDB_SHIFT;
+	if (b1 >= self->bbdb_entries)
+		b1 = (u64)self->bbdb_entries - 1;
+	for (b = b0; b <= b1; b++)
+		self->bbdb[b / BBDB_BPL] |= (unsigned long)1 << (b % BBDB_BPL);
+	self->dirty = true;
+}
+
+u32 rfs_slice_bbdb_drain(struct rfs_slice *self, u32 *out, u32 cap, bool *whole)
+{
+	u32 i, n = 0;
+	bool was;
+
+	if (whole)
+		*whole = false;
+	if (!self)
+		return 0;
+	was = self->dirty;
+	if (!out)
+		cap = 0;
+	if (!self->bbdb || !self->bbdb_entries) {
+		if (whole && was)
+			*whole = true;		/* 无 BBDB 却脏：整片兜底 */
+		self->dirty = false;
+		return 0;
+	}
+	for (i = 0; i < self->bbdb_entries; i++) {
+		if (!bbdb_test(self, i))
+			continue;
+		if (n >= cap)
+			break;			/* 容量不足：剩余位保留，dirty 不复位 */
+		self->bbdb[i / BBDB_BPL] &= ~((unsigned long)1 << (i % BBDB_BPL));
+		out[n++] = i;
+	}
+	if (i >= self->bbdb_entries)
+		self->dirty = false;		/* 扫完全部 = 已取净 */
+	if (whole && was && n == 0)
+		*whole = true;			/* dirty 为真但 BBDB 无位：漏标兜底 */
+	return n;
+}
+
 /* 定位「可能包含 base 或其后第一个」的区间：首个 end > base 者。
  * 严格序下它 = 包含 base 的区间（base ∈ [iv.base, iv.end)），否则 = 第一个
  * base' ≥ base 的区间；无则 NULL。探针只填 base/len，比较器不读探针链接字段。*/
@@ -149,6 +248,7 @@ int rfs_slice_enable(struct rfs_slice *self, const struct rfs_slice_cfg *cfg)
 
 	self->alloc = cfg->alloc;		/* 内部化分配器（跨调用保留）*/
 	self->stat = cfg->stat;			/* 内部化 al_ 计数钩子（跨调用保留）*/
+	bbdb_release(self);			/* 清底：挡上次失败残留 */
 	iv_free_all(self);			/* 清底：挡上次失败残留 */
 	rfs_rb_init(&self->pos);
 	rfs_rb_init(&self->size);
@@ -157,6 +257,11 @@ int rfs_slice_enable(struct rfs_slice *self, const struct rfs_slice_cfg *cfg)
 	self->free_count = 0;
 	self->last_finish_hint = 0;
 	self->dirty = false;			/* 建树 = 载入盘面 = 已持久基线 */
+	if (bbdb_alloc(self, cfg->slice_bitscount) != 0) {
+		self->in_global_base_idx = 0;
+		self->slice_bitscount = 0;
+		return -ENOMEM;
+	}
 
 	bits = cfg->slice_base;
 	/* 逐段扫出极大空闲 run（连续 0）；每个 run 双挂主从树。*/
@@ -178,6 +283,7 @@ int rfs_slice_enable(struct rfs_slice *self, const struct rfs_slice_cfg *cfg)
 				    run_len);
 		if (rc) {				/* 异常回滚：退回未使能 + 空树 */
 			iv_free_all(self);
+			bbdb_release(self);
 			self->free_count = 0;
 			self->last_finish_hint = 0;
 			self->in_global_base_idx = 0;
@@ -200,6 +306,7 @@ int rfs_slice_shutdown(struct rfs_slice *self)
 		return -EINVAL;
 
 	iv_free_all(self);			/* 拆双树 + 还全部区间节点 */
+	bbdb_release(self);			/* 还 BBDB 原始指针 */
 	self->free_count = 0;
 	self->last_finish_hint = 0;
 	self->dirty = false;
@@ -339,7 +446,7 @@ int rfs_slice_free_interval(struct rfs_slice *self, u64 base, u64 len)
 		return rc;			/* 分配失败（god 抛 bad_alloc 对位）*/
 
 	self->free_count += len;
-	self->dirty = true;		/* D-15：空闲区间集已变（待落盘）*/
+	rfs_slice_bbdb_mark(self, base, base + len);	/* D-15+BBDB：空闲区间集已变 */
 	return 0;
 }
 
@@ -452,7 +559,7 @@ int rfs_slice_soft_occupy(struct rfs_slice *self, u64 base, u64 len,
 	}
 
 	self->free_count -= claimed;
-	self->dirty = true;		/* D-15：空闲区间集已变（待落盘）*/
+	rfs_slice_bbdb_mark(self, base, base + claimed);	/* D-15+BBDB：待落盘 */
 	if (base + claimed > self->last_finish_hint)/* 只进不退 */
 		self->last_finish_hint = base + claimed;
 	*rest_bits = len - claimed;
@@ -521,7 +628,7 @@ int rfs_slice_alloc_hard(struct rfs_slice *self, u8 align_log2, u64 bitscount,
 		}
 
 		self->free_count -= bitscount;
-		self->dirty = true;		/* D-15：空闲区间集已变（待落盘）*/
+		rfs_slice_bbdb_mark(self, s, s + bitscount);	/* D-15+BBDB：待落盘 */
 		if (right_base > self->last_finish_hint)/* 只进不退 */
 			self->last_finish_hint = right_base;
 		*out_base_idx = s;
@@ -593,7 +700,7 @@ int rfs_slice_soft_alloc(struct rfs_slice *self, u8 align_log2, u64 bitscount,
 		/* 先扣账、再 push_front：挖段已从树摘除但此前未扣账，故**必须先扣**；
 		 * 失败回滚 rfs_slice_free_interval 会 += t，与上式相抵（否则净多记 t）。*/
 		self->free_count -= t;
-		self->dirty = true;		/* D-15：空闲区间集已变（待落盘）*/
+		rfs_slice_bbdb_mark(self, s, s + t);	/* D-15+BBDB：待落盘 */
 		rc = rfs_run_list_push_front(out_runs, s, t);
 		if (rc) {
 			(void)rfs_slice_free_interval(self, s, t);	/* += t，与上式相抵 */

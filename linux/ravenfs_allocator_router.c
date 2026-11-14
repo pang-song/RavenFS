@@ -135,6 +135,9 @@ static int setup_group(struct rfs_alloc_group *g, u8 *raw, u64 nbits, u64 msb,
 	per = ((nbits + (u64)slice_count - 1) / (u64)slice_count + msb - 1) / msb * msb;
 	if (per == 0)
 		per = msb;
+	/* BBDB 索引 (g - base) >> 15 的前提：位图块绝不跨片。per 必须是 32768 的倍数。*/
+	if (per % RFS_IV_BBDB_BITS)
+		return -EINVAL;
 	g->per_slice_bits = per;
 
 	g->slices = (struct rfs_slice *)mem->alloc(mem->ctx,
@@ -769,6 +772,28 @@ bool rfs_allocator_block_dirty_take(struct rfs_allocator *self, u32 slice)
 	was = rfs_slice_dirty_take(s);
 	RFS_MUTEX_UNLOCK(&s->lock);
 	return was;
+}
+
+/* BBDB 出口（D-15 第二刀）：一次持锁 drain 片 `slice` 的全部脏位图块下标。
+ * 语义真值在片内（`rfs_slice.bbdb_drain`）；本层只做边界校验 + 锁。
+ * **必须在 FS 侧 dump / 重建之前调用**（先清后重建，并发变更重新标脏 → 下轮补写）。*/
+u32 rfs_allocator_block_bbdb_drain(struct rfs_allocator *self, u32 slice,
+				   u32 *out, u32 cap, bool *whole)
+{
+	struct rfs_slice *s;
+
+	if (whole)
+		*whole = false;
+	if (!self || !out)
+		return 0;
+	if (!rfs_allocator_enter(self))
+		return 0;
+	RFS_IV_SESSION(rfs_iv_guard, self);
+	if (slice >= self->slice_count || !self->blk_.slices)
+		return 0;
+	s = &self->blk_.slices[slice];
+	RFS_MUTEX_GUARD(rfs_bbdb_guard, &s->lock);
+	return rfs_slice_bbdb_drain(s, out, cap, whole);
 }
 
 /* ══════════════════════════ inode 数据面翻译 ══════════════════════════

@@ -11,7 +11,9 @@
  *                   bulk build（RFS_EXT_KIND_INODE）；fr → 释放旧扁区 + hard_alloc 新区
  *                   整段重写；刷新 SB 四字段（sbi 内存）。
  *               (2) mdata 脏节点刷盘（新树节点 / inode 片内容）。
- *               (3) block 位图补集重建（全占用 → 逐片 dump 空闲位清零）→ 写回设备。
+ *               (3) block 位图补集重建（全占用 → 逐片 dump 空闲位清零）→ 写回设备：
+ *                   重建仍是整片（纯内存）；写回按 BBDB（位图块级脏位图，D-15 第二刀）
+ *                   只写变过的块，并批量提交（mark + 异步 write，按批 wait）。
  *               (4) SB 最后写（crc + latest_syn_time；见 super.c ravenfs_sb_write_sync）。
  *               因 (1) 取块会改 block 分配器，(3) 在其后重建才能捕获。
  *   ③ destroy：rfs_allocator_fini（含 inode 数据面拆树）+ 释放 words；幂等。
@@ -34,9 +36,15 @@
 #include "ravenfs.h"
 #include "ravenfs_allocator_adapter.h"
 #include "ravenfs_allocator_top.h"
+#include "ravenfs_allocator_slice.h"
 #include "ravenfs_run_list.h"
 #include "ravenfs_extent.h"
 #include "ravenfs_mdata_cache_core.h"
+
+/* BBDB 粒度必须严格等于一个 FS block 的位图块（4096B × 8 = 32768 位）。
+ * 这一条是 BBDB 索引（>> RFS_IV_BBDB_SHIFT）正确性的根基，任何一侧改动都立即炸编译。*/
+_Static_assert(RFS_IV_BBDB_BITS == RAVENFS_BITS_PER_BLOCK,
+	       "BBDB granularity must equal one FS block bitmap");
 
 /* ═══════════════════════ 注入分配回调（GFP_NOFS）═══════════════════════ */
 
@@ -155,57 +163,89 @@ static void bm_slice_block_range(const struct ravenfs_alloc_mgr *m, u64 bitmap_b
 		*b1 = bitmap_blocks;
 }
 
-/* 写回 block 位图镜像（D-15 按脏写回）。
- *   · `wr` 非空：只写「本次 checkpoint 收集到的待写片」覆盖的位图块；
- *   · `wr` 空（分配失败降级 / 无脏位图）：退化为全量写。
- * 返回 0 / -EIO；实际写出的块数写入 *out_blocks（供 `al_checkpoint_blocks` 记脏块数）。
- * 保留逐块 mark + `sync_dirty_buffer` 的确定性落盘语义（批量提交 = D-15 正交第二刀，
- * 本轮暂不引入，先只收敛「写多少」）。*/
+/* 批量提交批大小：限制同时在途的 buffer_head / 页缓存占用（128 × 4K = 512 KiB）。
+ * bh 指针数组由 checkpoint 在**堆**上分配（内核栈小，绝不占栈）；分配失败则
+ * bm_image_save 退化为逐块同步写（旧语义，仅损失批量度）。*/
+#define BM_WRITE_BATCH	128
+
+/* 一批异步写收口：逐个 wait + 错误聚合 + 释放引用。*/
+static void bm_batch_reap(struct buffer_head **bhs, u32 n, int *err)
+{
+	u32 k;
+
+	for (k = 0; k < n; k++) {
+		wait_on_buffer(bhs[k]);
+		if (buffer_write_io_error(bhs[k]))
+			*err = -EIO;
+		brelse(bhs[k]);
+	}
+}
+
+/* 写回 block 位图镜像（D-15：按脏写回；D-15 第二刀：批量提交）。
+ *   · `wr` 非空：只写「本次 drain 到的脏位图块」（按**全局位图块**下标索引）；
+ *   · `wr` 空（分配失败降级 / 全量）：写全部块；
+ *   · `bhs` 非空：堆上的批缓冲，走异步批量提交；
+ *   · `bhs` 空：逐块 `sync_dirty_buffer`（旧语义兜底，不占栈）。
+ * 批量路径：`sb_getblk`（整块覆写，无需先读）→ memcpy → mark_buffer_dirty →
+ * `write_dirty_buffer` 异步发出 → 每 BM_WRITE_BATCH 块统一 `wait_on_buffer` 收口。
+ * 失败经 `buffer_write_io_error` 判定（`write_dirty_buffer` 无返回值）。
+ * 末尾的持久化 flush 由调用方 `ravenfs_allocator_flush_locked` 统一发出。
+ * 返回 0 / -EIO；实际写出的块数写入 *out_blocks（供 `al_checkpoint_blocks`）。*/
 static int bm_image_save(struct super_block *sb, struct ravenfs_alloc_mgr *m,
-			 const unsigned long *wr, u64 *out_blocks)
+			 const unsigned long *wr, struct buffer_head **bhs,
+			 u64 *out_blocks)
 {
 	struct ravenfs_sb_info *sbi = sb->s_fs_info;
-	u64 per = rfs_allocator_block_per_slice_bits(&m->alloc);
-	u32 ns = rfs_allocator_slice_count(&m->alloc);
 	u64 wrote = 0;
-	u32 i;
+	u32 n = 0;
+	u64 b;
+	int err = 0;
 
 	if (out_blocks)
 		*out_blocks = 0;
-	if (!m->blk_words || !per || !ns)
+	if (!m->blk_words)
 		return -EINVAL;
-	for (i = 0; i < ns; i++) {
-		u64 b0, b1, b;
 
-		if ((u64)i * per >= m->blk_nbits)
+	for (b = 0; b < sbi->bitmap_blocks; b++) {
+		struct buffer_head *bh;
+
+		if (wr && !test_bit(b, wr))
+			continue;			/* 非脏位图块：跳过 */
+		bh = sb_getblk(sb, ravenfs_dev_blk(sbi, sbi->bitmap_start + b));
+		if (!bh) {
+			RFS_STAT_INC(sb, err_meta_io);
+			pr_err("ravenfs: bitmap image save fail at FS_blk %llu\n",
+			       (unsigned long long)(sbi->bitmap_start + b));
+			err = -EIO;
 			break;
-		if (wr && !test_bit(i, wr))
-			continue;			/* 非待写片：跳过 */
-		bm_slice_block_range(m, sbi->bitmap_blocks, i, per, &b0, &b1);
-		for (b = b0; b < b1; b++) {
-			struct buffer_head *bh =
-				sb_bread(sb, ravenfs_dev_blk(sbi, sbi->bitmap_start + b));
+		}
+		memcpy(bh->b_data, m->blk_words + (b << 12), RAVENFS_BLOCK_SIZE);
+		RFS_STAT_INC(sb, io_write_ops);
+		RFS_STAT_ADD(sb, io_write_bytes, RAVENFS_BLOCK_SIZE);
+		wrote++;
 
-			if (!bh) {
-				RFS_STAT_INC(sb, err_meta_io);
-				pr_err("ravenfs: bitmap image save fail at FS_blk %llu\n",
-				       (unsigned long long)(sbi->bitmap_start + b));
-				if (out_blocks)
-					*out_blocks = wrote;
-				return -EIO;
-			}
-			memcpy(bh->b_data, m->blk_words + (b << 12), RAVENFS_BLOCK_SIZE);
+		if (!bhs) {			/* 兜底：逐块同步（无批缓冲）*/
 			mark_buffer_dirty(bh);
-			sync_dirty_buffer(bh);
+			if (sync_dirty_buffer(bh))
+				err = -EIO;
 			brelse(bh);
-			RFS_STAT_INC(sb, io_write_ops);
-			RFS_STAT_ADD(sb, io_write_bytes, RAVENFS_BLOCK_SIZE);
-			wrote++;
+			continue;
+		}
+		mark_buffer_dirty(bh);
+		write_dirty_buffer(bh, 0);	/* 异步发出；完成后解锁 */
+		bhs[n++] = bh;
+		if (n == BM_WRITE_BATCH) {
+			bm_batch_reap(bhs, n, &err);
+			n = 0;
 		}
 	}
+	if (n)
+		bm_batch_reap(bhs, n, &err);
+	if (err)
+		RFS_STAT_INC(sb, err_meta_io);
 	if (out_blocks)
 		*out_blocks = wrote;
-	return 0;
+	return err;
 }
 
 /* 单片补集重建：全片置占用 → dump 该片空闲区间清零（树为唯一真值）。*/
@@ -237,63 +277,127 @@ static int bm_rebuild_slice(struct ravenfs_alloc_mgr *m, u32 i, u64 base, u64 en
 	return 0;
 }
 
-/* block 组补集重建（D-15 按脏重建）：
- *   · `wr` 非空：只重建「自上次落盘以来变过」的片——脏标志取自**片内隐状态**
- *     （`rfs_allocator_block_dirty_take`，读-改-清、持片锁），非外层注入钩子。
- *     取脏在重建**之前**：期间并发 alloc/free 会重新置脏 → 下轮再写，绝不丢更新。
- *   · `wr` 空（分配失败降级）：退化旧「全片重建」。
- * 重建出的待写片集合写入调用方本地 `wr`，供 bm_image_save 定写回范围。*/
-static int checkpoint_block(struct ravenfs_alloc_mgr *m, bool full,
-			    unsigned long *wr)
+/* 全片兜底清 BBDB：用小块栈缓冲反复 drain，直到取净（含 dirty 清零）。
+ * 仅在全量回退 / 降级路径使用（正常路径一次 drain 即可）。*/
+static void bbdb_discard_slice(struct ravenfs_alloc_mgr *m, u32 i)
 {
-	u64 per = rfs_allocator_block_per_slice_bits(&m->alloc);
-	u32 ns = rfs_allocator_slice_count(&m->alloc);
-	u64 nbits = m->blk_nbits;
-	bool selective = !full && wr;
-	u32 i;
+	u32 tmp[32];
+	bool whole;
 
-	if (!m->blk_words || !per || !ns)
-		return -EINVAL;
-	if (wr)
-		bitmap_zero(wr, ns);
-	for (i = 0; i < ns; i++) {
-		u64 base = (u64)i * per;
-		u64 end = base + per;
-		int rc;
-
-		if (base >= nbits)
-			break;
-		if (end > nbits)
-			end = nbits;
-
-		if (selective && !rfs_allocator_block_dirty_take(&m->alloc, i))
-			continue;			/* 该片自上次落盘未变：跳过 */
-		rc = bm_rebuild_slice(m, i, base, end);
-		if (rc)
-			return rc;
-		if (wr)
-			set_bit(i, wr);
-	}
-	return 0;
+	while (rfs_allocator_block_bbdb_drain(&m->alloc, i, tmp,
+			(u32)ARRAY_SIZE(tmp), &whole) == (u32)ARRAY_SIZE(tmp))
+		;
 }
 
-/* D-15 组合入口：重建（按脏）→ 写回（按待写片）。待写片集合**本调用本地化**
- * （栈外小位图，片数不过数百位），无共享可变态 → 并发 flush（TTL vs sync_fs）安全。
- * 位图分配失败 → wr=NULL → checkpoint/bm_image_save 自动全量（旧行为）。*/
+/* block 位图 checkpoint（D-15 第二刀）：
+ *   两种粒度叠在一起：`dirty` 决定**哪些片要重建**，BBDB 决定**哪些块要写**。
+ *   重建仍是整片（纯内存、便宜）；写回只写 BBDB 命中的位图块。
+ *
+ *   · 选择性路径：
+ *       pass1 逐片 `bbdb_drain`（读-改-清，持片锁）→ 全局块位图 `wr` + 待重建片 `wsr`；
+ *       pass2 对 `wsr` 命中的片整片重建（期间并发变更会重新标脏 → 下轮补写）；
+ *       pass3 `bm_image_save(wr)` 只写命中块。
+ *   · `*whole`（dirty 为真但 BBDB 无位）= 新变更点漏标 BBDB 的保守兜底 → 该片整片写。
+ *   · 全量回退（临时位图分配失败）：先逐片 drain 丢弃（清 BBDB + dirty），再全片重建、
+ *     写全部块。清位在重建前，期间并发变更重新标脏。
+ * 待写集合**本调用本地化**，无共享可变态 → 并发 flush（TTL vs sync_fs）安全。*/
 static int bm_checkpoint_save(struct super_block *sb, struct ravenfs_alloc_mgr *m,
 			      u64 *out_blocks)
 {
+	struct ravenfs_sb_info *sbi = sb->s_fs_info;
+	u64 per = rfs_allocator_block_per_slice_bits(&m->alloc);
 	u32 ns = rfs_allocator_slice_count(&m->alloc);
-	unsigned long *wr;
-	int rc;
+	u64 nb = sbi->bitmap_blocks;
+	u64 bpb = DIV_ROUND_UP_ULL(per, RAVENFS_BITS_PER_BLOCK);
+	unsigned long *wr = NULL, *wsr = NULL;
+	u32 *hits = NULL;
+	struct buffer_head **bhs = NULL;
+	bool full;
+	u32 i;
+	int rc = 0;
 
 	if (out_blocks)
 		*out_blocks = 0;
-	wr = ns ? bitmap_zalloc(ns, GFP_NOFS) : NULL;
-	rc = checkpoint_block(m, wr == NULL, wr);
-	if (!rc)
-		rc = bm_image_save(sb, m, wr, out_blocks);
+	if (!m->blk_words || !per || !ns || !nb)
+		return -EINVAL;
+
+	wr = bitmap_zalloc(nb, GFP_NOFS);
+	wsr = bitmap_zalloc(ns, GFP_NOFS);
+	hits = bpb ? kmalloc_array((u32)bpb, sizeof(*hits), GFP_NOFS) : NULL;
+	/* 批缓冲是**优化项**，不是正确性项：分配失败只退化为逐块同步，绝不拖累
+	 * dirty 选择（更不能因此触发全量写）。堆分配，不占内核栈。*/
+	bhs = kcalloc(BM_WRITE_BATCH, sizeof(*bhs), GFP_NOFS);
+	full = (!wr || !wsr || !hits);
+
+	if (full) {
+		/* 降级：清 BBDB（先清）→ 全片重建 → 全量写。 */
+		for (i = 0; i < ns; i++) {
+			u64 base = (u64)i * per;
+			u64 end = base + per;
+
+			if (base >= m->blk_nbits)
+				break;
+			if (end > m->blk_nbits)
+				end = m->blk_nbits;
+			bbdb_discard_slice(m, i);
+			rc = bm_rebuild_slice(m, i, base, end);
+			if (rc)
+				goto out;
+		}
+		rc = bm_image_save(sb, m, NULL, bhs, out_blocks);
+		goto out;
+	}
+
+	/* pass1：取脏（必须在重建之前）。 */
+	for (i = 0; i < ns; i++) {
+		u64 b0, b1;
+		bool whole = false;
+		u32 n, k;
+
+		if ((u64)i * per >= m->blk_nbits)
+			break;
+		n = rfs_allocator_block_bbdb_drain(&m->alloc, i, hits,
+						   (u32)bpb, &whole);
+		if (!n && !whole)
+			continue;
+		bm_slice_block_range(m, nb, i, per, &b0, &b1);
+		for (k = 0; k < n; k++) {
+			u64 gb = b0 + hits[k];
+
+			if (gb < b1 && gb < nb)
+				__set_bit(gb, wr);
+		}
+		if (whole) {
+			u64 gb;
+
+			for (gb = b0; gb < b1; gb++)
+				__set_bit(gb, wr);
+		}
+		set_bit(i, wsr);
+	}
+
+	/* pass2：只重建 BBDB 命中的片。 */
+	for (i = 0; i < ns; i++) {
+		u64 base, end;
+
+		if (!test_bit(i, wsr))
+			continue;
+		base = (u64)i * per;
+		end = base + per;
+		if (end > m->blk_nbits)
+			end = m->blk_nbits;
+		rc = bm_rebuild_slice(m, i, base, end);
+		if (rc)
+			goto out;
+	}
+
+	/* pass3：只写 BBDB 命中的块。 */
+	rc = bm_image_save(sb, m, wr, bhs, out_blocks);
+out:
 	bitmap_free(wr);
+	bitmap_free(wsr);
+	kfree(hits);
+	kfree(bhs);
 	return rc;
 }
 
@@ -1008,7 +1112,7 @@ static int ravenfs_allocator_flush_locked(struct super_block *sb,
 	}
 	(void)ravenfs_issue_flush(sb);
 
-	/* (3) block 位图补集重建 + 写回（D-15：只重建/回写脏片） */
+	/* (3) block 位图补集重建 + 写回（D-15：按 BBDB 位图块级脏写 + 批量提交） */
 	rc = bm_checkpoint_save(sb, m, &wrote);
 	if (rc) {
 		RFS_AL_INC(sb, al_checkpoint_fail);

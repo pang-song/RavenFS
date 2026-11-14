@@ -274,6 +274,13 @@ int	rfs_allocator_dump_slice(struct rfs_allocator *self, u32 slice,
  * 越界 / 未装配 → false。语义真值在片内（`rfs_slice.dirty`，见片头）。*/
 bool	rfs_allocator_block_dirty_take(struct rfs_allocator *self, u32 slice);
 
+/* BBDB 块级脏出口（D-15 第二刀）：一次持锁 drain 片 `slice` 的全部脏位图块下标
+ * （相对本片，写入 out[cap]，读-改-清）并返回个数；`*whole` = true 表示
+ * 「dirty 为真但 BBDB 无位」→ 调用方整片写兜底。越界 / 未装配 → 0。
+ * **必须在 dump / 重建之前调用**（顺序即正确性）。*/
+u32	rfs_allocator_block_bbdb_drain(struct rfs_allocator *self, u32 slice,
+				       u32 *out, u32 cap, bool *whole);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
