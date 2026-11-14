@@ -3,7 +3,13 @@
 #   内核更新：DKMS alpm hook 自动为每个已装内核重编（需对应 *-headers）。
 #   initramfs：自带 /etc/mkinitcpio.conf.d/ravenfs.conf → 自动入镜像。
 #
-# pkgver=0.2.5（2026-11-06）—— 本版本内容：
+# pkgver=0.2.6（2026-11-14）—— 本版本内容：
+#   · 修复 inode 数据面 fr / extent dump 的「计数→拷贝」TOCTOU：
+#     dump_* 在同一把读锁内报告实时条目数，适配层按 need 扩容重试；
+#     并发 inode free/grow 不再让 flush 因 -ENOSPC→-EIO 整轮中止。
+#     （见 Docs/linux/ravenfs-inode-plane-dump-toctou.md §12）
+#
+# pkgver=0.2.5（2026-11-06）—— 上一版本内容：
 #   · system_mount 生命周期补齐：ko 在 rw 挂载/干净卸载时维护
 #     latest_mount_time / latest_umount_time、system_mount_counter、
 #     system_mount_time_accumulate；下次挂载补记 abnormal_shutdown_counts。
@@ -13,10 +19,10 @@
 #
 # ⚠️ 盘面 v2.0：与 v1.x 不兼容 → 需 reformat，无迁移工具。
 #
-# 包内容沿用 0.2.4 pkgrel=2：DKMS 源快照 + 公共盘面契约头
+# 包内容沿用 0.2.5：DKMS 源快照 + 公共盘面契约头
 # /usr/include/ravenfs/{disk_struct_v2.0.h, magics.h, rc.hpp} + /usr/bin/rfs_cachectl。
 pkgname=ravenfs-dkms
-pkgver=0.2.5
+pkgver=0.2.6
 
 pkgrel=1
 pkgdesc="RavenFS (experimental) kernel module, built via DKMS"
