@@ -3,6 +3,12 @@
 `rfs_admin` 直接对 **RavenFS 镜像文件**（普通 file，必要时也可只读块设备）做浏览、
 读写、递归复制、删除、空间统计、全盘审计和 `.vmcore` 检查。
 
+> **定位**：RavenFS 一等工具（与上帝类 / Linux KO / audit 族并列）——
+> 离线镜像运维 + 造盘/改盘。
+> **契约层**：`Docs/rfs_admin/01_base_draft.md`；
+> **script 扩展规格**：`Docs/rfs_admin/02_script_draft.md`（未实现）。
+> 本 README 只负责快速用法，语义冲突以契约文档为准。
+
 **不需要 `sudo`，不需要 `mount`，不需要 `losetup`。** 工具用与内核模块同一份
 上帝类（`RavenFS_juvenile`）以文件 fd 挂载，普通文件走 mmap 后端。
 
