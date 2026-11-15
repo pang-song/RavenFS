@@ -34,7 +34,7 @@
 | 单命令（读/写） | ✅ 实现并有回归 |
 | `rm --batch` / `--stdin`（一次挂载批量删） | ✅ 实现，`tools/rfs_admin/selftest_batch_rm.sh` 23 项 |
 | `--uid/--gid` 可选身份层 | ✅ 实现；契约见 `Docs/rfs_admin_cred_draft.md` |
-| `script`（写命令顺序执行 + 影子镜像回滚） | ⛔ 未实现；规格见 `02_script_draft.md` |
+| `script`（写命令顺序执行 + 命令级回滚） | ⛔ 未实现；规格见 `02_script_draft.md` |
 | `serve`（网络/本地 socket 外壳） | ⛔ 未启动；仅在 script 稳定后评估 |
 
 > 定位已由设计方确认（2026-11-15）：rfs_admin 是与上帝类 / Linux KO /
@@ -53,9 +53,8 @@
 - 进程被 `SIGKILL`/掉电 → 未提交的位图/fr 变更会表现为 audit 泄漏；
   这是“无 journal”的直接后果，不是 bug。工具在批量/脚本模式对
   `SIGINT/SIGTERM` 做优雅收尾（命令边界退出并正常提交）。
-- **script 模式的唯一例外**：固定 3 次挂载（原镜像只读基线审计 →
-  影子读写执行 → 影子只读终审），写操作只落在影子；终审 `audit bad=0`
-  后才 `rename` 覆盖原镜像，失败/中断只丢弃影子，原镜像字节不变。
+- **script 模式**：仍是 1 次读写挂载；失败命令做**命令级回滚**后停止，
+  已成功命令保留并提交；是否干净由外部 `audit` 判定（script 不在内部跑 audit）。
 
 ### 2.2 离线独占
 
@@ -63,8 +62,8 @@
 - rfs_admin **不做** `mount(2)` / `losetup` / 设备状态 ioctl；
 - 普通文件仅 `open/read/write/pread/pwrite/mmap/fsync`；
 - 没有并发锁协议：不要与内核挂载、其他 rfs_admin/fsck/compact 同时写同一镜像；
-- `script` 只接受**普通文件镜像**：它需要同目录影子镜像 + `rename` 提交；
-  块设备/符号链接路径直接拒绝（退出 2），请用外部快照或先复制成普通文件。
+- `script` 与普通写命令使用同一镜像类型（普通文件或离线块设备），
+  不做整脚本影子复制。
 
 ### 2.3 路径语义
 
