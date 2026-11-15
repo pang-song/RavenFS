@@ -1,6 +1,8 @@
 # rfs_admin script 扩展规格（草案）
 
-> 状态：**draft — 规格先行，尚未实现**（2026-11-15 立，同日三次收窄）
+> 状态：**draft — 已实现并自测（2026-11-15），待冷却升 spec**
+> 实现：`tools/rfs_admin/rfs_admin.cpp`（`script_preflight` / `cmd_script_run` /
+> `dispatch_command`）；回归：`tools/rfs_admin/selftest_script.sh`（79 项）
 > 前置：`01_base_draft.md`（基础功能契约）
 > 目标读者：实现者（AI）、设计方
 >
@@ -426,3 +428,24 @@ stdout 每行一个 JSON 对象，UTF-8，`\n` 结尾，逐条 flush。
 2. 是否允许外部 audit 在失败镜像上直接跑（不强制先重建），以便定位问题？
 3. `rfs_admin script` 是否需要 `--progress N`（默认 1000，stderr），
    还是完全静默、只看最终 summary？
+
+## 16. 实现备注（2026-11-15）
+
+实现与规格的已知差异/补充，均属**呈现层**，不改变执行语义：
+
+1. `rc` / `rc_name`：命令函数返回的是进程退出码（0/1/2），不是
+   `result_code_t`。故 `rc_name` 映射为 `RC_OK` / `EXEC_FAIL`（1）/
+   `RC_ERR_STATE`（2，路径/用法/I/O）；`error` 字段由 `errf` 捕获的命令
+   首条诊断原文（命令自身的 `RC_*` 名称仍写在各命令的 stderr 输出里）。
+2. 空脚本：只发一条 `summary`（`total=0`），不发 `begin`，不挂载。
+3. `fatal.kind` 在规格示例的 `parse` 之外，补 `io`（脚本打不开/读失败）、
+   `usage`（参数个数错）、`mount`（挂载失败）三种“还没开始执行”的错误。
+4. `rm --batch` 的清单路径同样按进程 CWD 解析（与 `put` host 路径一致）。
+5. 实现落点：`dispatch_command()` 单一派发器；`GracefulSignalGuard` 由原
+   `RmSignalGuard` 泛化，`g_interrupted` 由 `rm --batch` 与 `script` 共用；
+   `put` / `cpin` 的 1 MiB 块与条目边界也检查中断标志。
+6. 实测（build_v20，Release，NVMe 上普通镜像文件）：
+   - 10,000 put + 101 mkdir：一次挂载 181 ms，audit PASS；
+   - 50,500 条写命令：915 ms，audit PASS；
+   - 等价工作量逐条进程调用（400 次挂载）：1300 ms → script 13 ms（≈100×）；
+   - `selftest_script.sh` 79 项全过；`selftest_batch_rm.sh` 23 项全过（无回归）。

@@ -6,7 +6,7 @@
 > **定位**：RavenFS 一等工具（与上帝类 / Linux KO / audit 族并列）——
 > 离线镜像运维 + 造盘/改盘。
 > **契约层**：`Docs/rfs_admin/01_base_draft.md`；
-> **script 扩展规格**：`Docs/rfs_admin/02_script_draft.md`（未实现）。
+> **script 扩展规格**：`Docs/rfs_admin/02_script_draft.md`（已实现，待冷却升 spec）。
 > 本 README 只负责快速用法，语义冲突以契约文档为准。
 
 **不需要 `sudo`，不需要 `mount`，不需要 `losetup`。** 工具用与内核模块同一份
@@ -160,6 +160,7 @@ inode 访问：
 | `truncate <path> <size>` | 截断/扩展普通文件（扩展为稀疏零） |
 | `chmod <八进制mode> <path>` | 改盘上 `mode_xattr` 的权限 12 位（如 `644` / `600` / `755`） |
 | `chown <uid>:<gid> <path>` | 改盘上 inode 属主；身份层启用时仅 root 可用 |
+| `script <file\|->` | 一次挂载顺序执行写命令脚本；fail-fast；stdout 恒 JSONL（见 §4.3） |
 
 安全拒绝：
 
@@ -200,6 +201,59 @@ find ... | rfs_admin img rm --stdin -r
 
 验收脚本：`tools/rfs_admin/selftest_batch_rm.sh <build_dir>`（批量 vs 逐条
 逐 inode 等价、父先删跳过、fail-fast、SIGINT 提交、audit 全净）。
+
+### 4.3 写命令脚本（`script`）
+
+把一份写命令计划交给**一个进程、一次读写挂载**执行，消除 O(命令数) 次挂载。
+语法与普通 CLI 完全一致，不发明第二套语言。
+
+```bash
+rfs_admin img script plan.rfs
+rfs_admin img script - <<'EOF'
+#!rfs-script v1
+mkdir -p /x/y
+put host/a.bin /x/y/a.bin
+chmod 600 /x/y/a.txt
+rm /x/y/b.bin
+cpin host/tree /imp
+EOF
+```
+
+契约（完整规格 `Docs/rfs_admin/02_script_draft.md`）：
+
+- **只允许写命令**：`mkdir / chmod / chown / put / truncate / rm / cpin`；
+  任何读命令（含 `audit`）、`pwrite/append/zero`、`script/serve`、`--stdin`
+  以及 `--uid/--gid/--json/--readonly` 都在**预解析阶段**拒绝（退出 2、零写入）；
+- `#!rfs-script v1` 可选；未知版本/乱写 → 退出 2；
+- 一行一条命令；整行 `#` 注释；POSIX 子集分词（单/双引号、`\` 转义），
+  **零展开**：`$VAR`、`~`、`*`、`?`、`[`、反引号全部按字面；
+- host 路径按 rfs_admin 进程 **CWD** 解析；脚本所在目录不作为基准；
+- **fail-fast**：首个失败命令即停，后续不执行；没有 `--keep-going`；
+  `rm --batch` 必须显式带 `--fail-fast`；
+- **无回滚 / 无原子性 / 无影子镜像**：失败前已成功的命令保留，失败命令可能
+  留下部分修改；实验盘失败/中断后的标准动作是 **`mkfs -f` 重建**；
+- **不跑 audit**：审计是外部步骤；
+- `SIGINT/SIGTERM` 只置标志，在命令/块/条目边界优雅退出并正常提交，
+  `summary.interrupted=true`、`partial=true`，退出 1；
+- 空脚本：不挂载写、退出 0。
+
+stdout 恒 JSONL（无人类文本模式），命令的人类输出全部改道 stderr：
+
+```json
+{"v":1,"type":"begin","image":"/path/img","readonly":false,"pid":1234}
+{"v":1,"type":"result","seq":1,"line":3,"cmd":"put","argv":["a.bin","/x/y/a.bin"],"ok":true,"rc":0,"rc_name":"RC_OK","error":null,"kind":null,"ms":0.42}
+{"v":1,"type":"fatal","kind":"parse","line":9,"cmd":"ls","argv":["/"],"rc":2,"rc_name":"SCRIPT_PARSE","error":"命令 'ls' 不是写命令","ms":0}
+{"v":1,"type":"summary","total":10,"ok":9,"failed":1,"interrupted":false,"stopped_at_line":9,"partial":true,"ms":123.4}
+```
+
+- `rc` 是命令的进程退出码（0/1/2），`rc_name`：`RC_OK` / `EXEC_FAIL` /
+  `RC_ERR_STATE`；`error` 是命令首条诊断原文；
+- `kind`：`exec` / `interrupt`（失败 result）；`fatal.kind`：`parse` /
+  `io` / `usage` / `mount`；
+- `partial=true` 只提示“建议重建实验盘”，工具不会修复任何东西。
+
+验收脚本：`tools/rfs_admin/selftest_script.sh <build_dir>`（白名单/成功/fail-fast/
+重建闭环/SIGINT/shebang/JSONL 纯净/10,000 条规模/`rm --batch`/无回滚产物）。
 
 ---
 

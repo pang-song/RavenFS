@@ -9,7 +9,7 @@
 > **audit 族**（契约裁判）· **rfs_admin**（离线镜像运维 + 造盘/改盘）。
 >
 > 本文件是基础功能的**契约层**；`README.md` 是快速用法层；
-> `02_script_draft.md` 是 script 扩展规格（未实现）。
+> `02_script_draft.md` 是 script 扩展规格（已实现，待冷却升 spec）。
 
 ---
 
@@ -34,7 +34,7 @@
 | 单命令（读/写） | ✅ 实现并有回归 |
 | `rm --batch` / `--stdin`（一次挂载批量删） | ✅ 实现，`tools/rfs_admin/selftest_batch_rm.sh` 23 项 |
 | `--uid/--gid` 可选身份层 | ✅ 实现；契约见 `Docs/rfs_admin_cred_draft.md` |
-| `script`（写命令顺序执行，无原子性） | ⛔ 未实现；规格见 `02_script_draft.md` |
+| `script`（写命令顺序执行，无原子性） | ✅ 实现并自测（`selftest_script.sh` 79 项），待冷却；规格见 `02_script_draft.md` |
 | `serve`（网络/本地 socket 外壳） | ⛔ 未启动；仅在 script 稳定后评估 |
 
 > 定位已由设计方确认（2026-11-15）：rfs_admin 是与上帝类 / Linux KO /
@@ -170,6 +170,7 @@
 | 测试 | 覆盖 |
 |---|---|
 | `tools/rfs_admin/selftest_batch_rm.sh <build>` | 批量 vs 逐条等价、父先删跳过、fail-fast/continue、SIGINT 提交、audit 全净 |
+| `tools/rfs_admin/selftest_script.sh <build>` | script 白名单/成功/fail-fast/重建闭环/SIGINT/shebang/JSONL 纯净/10,000 条规模/`rm --batch`/无回滚产物 |
 | 手工/里程碑流程 | mkfs → cpin → audit → rm → audit → 重挂载 audit |
 
 ### 5.2 新增命令的验收门槛
@@ -211,6 +212,7 @@ rfs_admin 后续会继续长功能（script、可能的 serve、更多内容原�
 | `tools/rfs_admin/rfs_admin.cpp` | 全部命令、挂载生命周期、身份层、batch rm、未来 script/serve |
 | `tools/rfs_admin/README.md` | 用法、示例、快速参考 |
 | `tools/rfs_admin/selftest_batch_rm.sh` | 批量删除回归 |
+| `tools/rfs_admin/selftest_script.sh` | script 顺序执行回归 |
 | `Docs/rfs_admin/01_base_draft.md` | 本文（契约层） |
 | `Docs/rfs_admin/02_script_draft.md` | script 规格（未实现） |
 | `include/ravenfs/*` | 只读契约，不因工具扩展而改 |

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cinttypes>
 #include <csignal>
 #include <cstdarg>
@@ -63,6 +64,17 @@ static bool     g_cred_enforce = false;
 static uint32_t g_cred_uid = 0;
 static uint32_t g_cred_gid = 0;
 
+/* ── 全局优雅中断标志（SIGINT/SIGTERM）─────────────────────────────
+ * 只置 sig_atomic_t，长命令在块/条目/命令边界检查；不做回滚，正常析构
+ * 提交已落盘的部分。rm 批量 / script 共用（D1 的 RmSignalGuard 泛化）。 */
+static volatile sig_atomic_t g_interrupted = 0;
+static void graceful_on_signal(int) { g_interrupted = 1; }
+
+/* script 执行期间捕获 errf 的首条错误，作为 JSONL result 的 error 字段。 */
+static bool        g_script_capture = false;
+static bool        g_in_script = false;
+static std::string g_script_err;
+
 static constexpr uint64_t kChunk = 1ULL << 20;          /* 1 MiB 流式块 */
 static constexpr uint64_t kPtrInvalid52 = (uint64_t)PTR_INVALID & ((1ULL << 52) - 1);
 
@@ -101,6 +113,15 @@ static void errf(const char *fmt, ...)
     std::vfprintf(stderr, fmt, ap);
     std::fputc('\n', stderr);
     va_end(ap);
+
+    /* script 模式：捕获首条错误原文（命令的人类可读诊断落 stderr）。 */
+    if (g_script_capture && g_script_err.empty()) {
+        va_start(ap, fmt);
+        char buf[1024];
+        std::vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        g_script_err = buf;
+    }
 }
 
 static bool ptr_invalid(uint64_t p) { return p == kPtrInvalid52 || p == PTR_INVALID; }
@@ -144,13 +165,17 @@ static bool ptr_invalid(uint64_t p) { return p == kPtrInvalid52 || p == PTR_INVA
         "  truncate <path> <size>\n"
         "  chmod <八进制mode> <path>               改权限位（如 644 / 600 / 755）\n"
         "  chown <uid>:<gid> <path>                改属主（仅 root）\n"
+        "  script <file|->                         一次挂载顺序执行写命令脚本（fail-fast，\n"
+        "                                          stdout 恒 JSONL；规格见\n"
+        "                                          Docs/rfs_admin/02_script_draft.md）\n"
         "\n"
         "示例:\n"
         "  rfs_admin ravenfs-data.img df\n"
         "  rfs_admin ravenfs-data.img ls -l /sparrowOS_full_mem_*.vmcore\n"
         "  rfs_admin ravenfs-data.img vmcore /sparrowOS_full_mem_xxx.vmcore --verify\n"
         "  rfs_admin ravenfs-data.img get /dump.vmcore /tmp/dump.vmcore\n"
-        "  rfs_admin ravenfs-data.img rm /old_dump.vmcore --shred\n");
+        "  rfs_admin ravenfs-data.img rm /old_dump.vmcore --shred\n"
+        "  rfs_admin ravenfs-data.img script plan.rfs\n");
     std::exit(code);
 }
 
@@ -2178,6 +2203,7 @@ static int cmd_put(RavenFS_juvenile &fs, const std::vector<std::string> &args)
     uint64_t off = 0;
     bool ok = true;
     for (;;) {
+        if (g_interrupted) { err = "被用户中断"; ok = false; break; }
         ssize_t n = ::read(hfd, buf.data(), buf.size());
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -2212,23 +2238,20 @@ static int cmd_put(RavenFS_juvenile &fs, const std::vector<std::string> &args)
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- * rm 批量模式的中断收尾
+ * 优雅中断守卫（rm 批量 / script 共用）
  *
  * 写挂载的唯一提交点是 fs 正常析构（all_sycn + 位图回写 + SB 时间戳）。
- * 批量删除如果被 Ctrl-C 直接打死，进程来不及析构 → 已释放的块/inode
- * 在盘面位图上仍是 used（audit 视为泄漏）。因此在批量模式安装
- * SIGINT/SIGTERM 处理器：只置标志，循环在条目边界优雅退出，让
- * main() 走正常 close_fs() 提交，保证 Ctrl-C 后镜像 audit 无新增 bad。
+ * 批量删除/脚本如果被 Ctrl-C 直接打死，进程来不及析构 → 已释放的块/inode
+ * 在盘面位图上仍是 used（audit 视为泄漏）。因此安装 SIGINT/SIGTERM
+ * 处理器：只置标志，循环在条目/命令边界优雅退出，让 main() 走正常
+ * close_fs() 提交，保证 Ctrl-C 后镜像 audit 无新增 bad。
  * ═══════════════════════════════════════════════════════════════════ */
-static volatile sig_atomic_t g_rm_interrupted = 0;
-static void rm_on_signal(int) { g_rm_interrupted = 1; }
-
-struct RmSignalGuard {
+struct GracefulSignalGuard {
     struct sigaction old_int{}, old_term{};
     bool active = false;
-    RmSignalGuard() {
+    GracefulSignalGuard() {
         struct sigaction sa{};
-        sa.sa_handler = rm_on_signal;
+        sa.sa_handler = graceful_on_signal;
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = 0;   /* 不 SA_RESTART：stdin 阻塞读可被 Ctrl-C 打断 */
         if (::sigaction(SIGINT, &sa, &old_int) == 0 &&
@@ -2236,7 +2259,7 @@ struct RmSignalGuard {
             active = true;
         }
     }
-    ~RmSignalGuard() {
+    ~GracefulSignalGuard() {
         if (!active) return;
         ::sigaction(SIGINT, &old_int, nullptr);
         ::sigaction(SIGTERM, &old_term, nullptr);
@@ -2249,7 +2272,7 @@ struct RmSignalGuard {
 static bool rm_recursive(RavenFS_juvenile &fs, uint64_t parent, const std::string &name,
                          bool shred, std::string &err)
 {
-    if (g_rm_interrupted) { err = "被用户中断"; return false; }
+    if (g_interrupted) { err = "被用户中断"; return false; }
     uint64_t inum = 0;
     result_code_t lr = fs.dir_lookup(parent, name.c_str(), &inum);
     if (lr != RC_OK) {
@@ -2263,7 +2286,7 @@ static bool rm_recursive(RavenFS_juvenile &fs, uint64_t parent, const std::strin
         std::string derr;
         if (!read_dir(fs, inum, entries, derr)) { err = derr; return false; }
         for (const auto &e : entries) {
-            if (g_rm_interrupted) { err = "被用户中断"; return false; }
+            if (g_interrupted) { err = "被用户中断"; return false; }
             if (!rm_recursive(fs, inum, e.name, shred, err)) return false;
         }
         result_code_t rr = fs.dir_rm_dentry(parent, name.c_str(), shred);
@@ -2450,8 +2473,8 @@ static int cmd_rm(RavenFS_juvenile &fs, const std::vector<std::string> &args)
 
     /* ── 批量模式：一次挂载内循环删除（D1） ── */
     if (batch || use_stdin) {
-        RmSignalGuard sig_guard;   /* Ctrl-C：置标志 → 优雅退出 → 正常析构提交 */
-        g_rm_interrupted = 0;
+        GracefulSignalGuard sig_guard;   /* Ctrl-C：置标志 → 优雅退出 → 正常析构提交 */
+        if (!g_in_script) g_interrupted = 0;   /* script 循环自己管理标志 */
         std::ifstream bf;
         if (batch) {
             bf.open(batch_file, std::ios::in | std::ios::binary);
@@ -2466,8 +2489,8 @@ static int cmd_rm(RavenFS_juvenile &fs, const std::vector<std::string> &args)
         uint64_t total = 0, ok_n = 0, fail_n = 0, skip_n = 0;
         bool aborted = false;
         std::string line;
-        while (!aborted && !g_rm_interrupted && std::getline(in, line)) {
-            if (g_rm_interrupted) break;
+        while (!aborted && !g_interrupted && std::getline(in, line)) {
+            if (g_interrupted) break;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             total++;
@@ -2511,7 +2534,7 @@ static int cmd_rm(RavenFS_juvenile &fs, const std::vector<std::string> &args)
                              (unsigned long long)fail_n, (unsigned long long)skip_n);
             }
         }
-        if (g_rm_interrupted) {
+        if (g_interrupted) {
             std::fprintf(stderr,
                          "rm: 收到中断信号，停止处理并正常提交（已处理 %llu 条）\n",
                          (unsigned long long)total);
@@ -2523,14 +2546,14 @@ static int cmd_rm(RavenFS_juvenile &fs, const std::vector<std::string> &args)
         std::fprintf(stderr,
                      "rm: 批量%s total=%llu ok=%llu failed=%llu skipped=%llu "
                      "free_blocks %llu → %llu (+%llu)\n",
-                     g_rm_interrupted ? "（中断，已提交）"
+                     g_interrupted ? "（中断，已提交）"
                                       : (aborted ? "（--fail-fast 中止）" : "完成"),
                      (unsigned long long)total, (unsigned long long)ok_n,
                      (unsigned long long)fail_n, (unsigned long long)skip_n,
                      (unsigned long long)free_before, (unsigned long long)free_after,
                      (unsigned long long)(free_after >= free_before
                                           ? free_after - free_before : 0));
-        if (g_rm_interrupted) return 1;
+        if (g_interrupted) return 1;
         return fail_n ? 1 : 0;
     }
 
@@ -2798,6 +2821,7 @@ static bool cpin_host_entry(RavenFS_juvenile &fs, const std::string &hostpath,
     uint64_t off = 0;
     bool ok = true;
     for (;;) {
+        if (g_interrupted) { err = "被用户中断"; ok = false; break; }
         ssize_t n = ::read(hfd, buf.data(), buf.size());
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -2841,6 +2865,7 @@ static bool cpin_host_dir(RavenFS_juvenile &fs, const std::string &hostdir,
     ::closedir(d);
     std::sort(names.begin(), names.end());
     for (const auto &n : names) {
+        if (g_interrupted) { err = "被用户中断"; return false; }
         std::string hp = hostdir;
         if (!hp.empty() && hp.back() != '/') hp += "/";
         hp += n;
@@ -3079,13 +3104,461 @@ static int cmd_find(RavenFS_juvenile &fs, const std::vector<std::string> &args)
 }
 
 /* ═══════════════════════════════════════════════════════════════════
+ * script —— 写命令顺序执行引擎
+ *
+ * 规格：Docs/rfs_admin/02_script_draft.md
+ *   · 预解析整份脚本（shebang/行/token/命令白名单）→ 任一错误退出 2、零写入；
+ *   · 一次读写挂载，逐行执行已校验的写命令，fail-fast；
+ *   · 无原子性/回滚/影子镜像：失败/中断后实验盘重新 mkfs；
+ *   · stdout 恒 JSONL（begin/result/fatal/summary），命令的人类输出落 stderr。
+ * ═══════════════════════════════════════════════════════════════════ */
+struct ScriptCommand {
+    uint64_t    line = 0;
+    std::string cmd;
+    std::vector<std::string> argv;
+};
+
+struct ScriptPlan {
+    std::vector<ScriptCommand> cmds;
+};
+
+struct ScriptFatal {
+    bool        set = false;
+    std::string kind = "parse";
+    uint64_t    line = 0;
+    std::string cmd;
+    std::vector<std::string> argv;
+    std::string error;
+};
+
+static constexpr size_t kScriptMaxLine   = 64u * 1024u;
+static constexpr size_t kScriptMaxTokens = 256u;
+static constexpr size_t kScriptMaxToken  = 64u * 1024u;
+static constexpr size_t kScriptMaxBytes  = 64ull * 1024ull * 1024ull;
+static constexpr size_t kScriptMaxCmds   = 1000000u;
+
+static double script_now_ms()
+{
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(
+               clock::now().time_since_epoch()).count();
+}
+
+static std::string json_argv(const std::vector<std::string> &a)
+{
+    std::string s = "[";
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (i) s += ',';
+        s += '"';
+        s += json_escape(a[i]);
+        s += '"';
+    }
+    s += ']';
+    return s;
+}
+
+static void script_emit_begin(const std::string &image, bool readonly)
+{
+    std::printf("{\"v\":1,\"type\":\"begin\",\"image\":\"%s\",\"readonly\":%s,"
+                "\"pid\":%ld}\n",
+                json_escape(image).c_str(), readonly ? "true" : "false",
+                (long)::getpid());
+    std::fflush(stdout);
+}
+
+static void script_emit_fatal(const ScriptFatal &f)
+{
+    std::printf("{\"v\":1,\"type\":\"fatal\",\"kind\":\"%s\",\"line\":%" PRIu64 ","
+                "\"cmd\":\"%s\",\"argv\":%s,\"rc\":2,\"rc_name\":\"SCRIPT_PARSE\","
+                "\"error\":\"%s\",\"ms\":0}\n",
+                json_escape(f.kind).c_str(), f.line,
+                json_escape(f.cmd).c_str(), json_argv(f.argv).c_str(),
+                json_escape(f.error).c_str());
+    std::fflush(stdout);
+}
+
+static void script_emit_summary(uint64_t total, uint64_t ok, uint64_t failed,
+                                bool interrupted, uint64_t stopped_line,
+                                bool partial, double ms)
+{
+    char stop[32];
+    if (stopped_line) std::snprintf(stop, sizeof(stop), "%" PRIu64, stopped_line);
+    else              std::snprintf(stop, sizeof(stop), "null");
+    std::printf("{\"v\":1,\"type\":\"summary\",\"total\":%" PRIu64 ",\"ok\":%" PRIu64
+                ",\"failed\":%" PRIu64 ",\"interrupted\":%s,\"stopped_at_line\":%s,"
+                "\"partial\":%s,\"ms\":%.2f}\n",
+                total, ok, failed, interrupted ? "true" : "false", stop,
+                partial ? "true" : "false", ms);
+    std::fflush(stdout);
+}
+
+static const char *script_rc_name(int rc)
+{
+    switch (rc) {
+    case 0:  return "RC_OK";
+    case 1:  return "EXEC_FAIL";
+    case 2:  return "RC_ERR_STATE";   /* 路径/用法/I/O（基础层退出码语义） */
+    default: return "EXEC_FAIL";
+    }
+}
+
+static void script_emit_result(uint64_t seq, const ScriptCommand &c, bool ok, int rc,
+                               const char *rname, const std::string &error,
+                               const char *kind, double ms)
+{
+    std::string err_json = error.empty() ? "null" : "\"" + json_escape(error) + "\"";
+    std::string kind_json = kind ? "\"" + std::string(kind) + "\"" : "null";
+    std::printf("{\"v\":1,\"type\":\"result\",\"seq\":%" PRIu64 ",\"line\":%" PRIu64
+                ",\"cmd\":\"%s\",\"argv\":%s,\"ok\":%s,\"rc\":%d,\"rc_name\":\"%s\","
+                "\"error\":%s,\"kind\":%s,\"ms\":%.2f}\n",
+                seq, c.line, json_escape(c.cmd).c_str(), json_argv(c.argv).c_str(),
+                ok ? "true" : "false", rc, rname, err_json.c_str(),
+                kind_json.c_str(), ms);
+    std::fflush(stdout);
+}
+
+/* ── §4.3 分词：POSIX 子集，字节保真，零展开 ─────────────────────── */
+static bool tokenize_script_line(const std::string &line,
+                                 std::vector<std::string> &out, std::string &err)
+{
+    std::string cur;
+    bool in_token = false;
+    size_t i = 0;
+    const size_t n = line.size();
+
+    auto push = [&]() -> bool {
+        if (!in_token) return true;
+        if (cur.size() > kScriptMaxToken) { err = "单 token 超过 64 KiB"; return false; }
+        out.push_back(cur);
+        if (out.size() > kScriptMaxTokens) { err = "单行超过 256 个 token"; return false; }
+        cur.clear();
+        in_token = false;
+        return true;
+    };
+
+    while (i < n) {
+        const char c = line[i];
+        if (c == ' ' || c == '\t') {
+            if (!push()) return false;
+            ++i;
+            continue;
+        }
+        in_token = true;
+        if (c == '\'') {
+            ++i;
+            const size_t j = line.find('\'', i);
+            if (j == std::string::npos) { err = "单引号未闭合"; return false; }
+            cur.append(line, i, j - i);
+            i = j + 1;
+        } else if (c == '"') {
+            ++i;
+            bool closed = false;
+            while (i < n) {
+                const char d = line[i];
+                if (d == '\\' && i + 1 < n &&
+                    (line[i + 1] == '"' || line[i + 1] == '\\')) {
+                    cur.push_back(line[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if (d == '"') { closed = true; ++i; break; }
+                cur.push_back(d);
+                ++i;
+            }
+            if (!closed) { err = "双引号未闭合"; return false; }
+        } else if (c == '\\') {
+            if (i + 1 >= n) { err = "行尾孤立反斜杠"; return false; }
+            cur.push_back(line[i + 1]);
+            i += 2;
+        } else {
+            cur.push_back(c);
+            ++i;
+        }
+        if (cur.size() > kScriptMaxToken) { err = "单 token 超过 64 KiB"; return false; }
+    }
+    return push();
+}
+
+/* §5.1 允许的写命令（严格等于基础层写命令，一条不多、一条不少） */
+static bool script_cmd_allowed(const std::string &c)
+{
+    return c == "mkdir" || c == "chmod" || c == "chown" ||
+           c == "put" || c == "truncate" ||
+           c == "rm" || c == "cpin";
+}
+
+static bool script_read_source(const std::string &path, std::string &out, std::string &err)
+{
+    if (path == "-") {
+        char buf[65536];
+        for (;;) {
+            const size_t n = std::fread(buf, 1, sizeof(buf), stdin);
+            if (n) {
+                out.append(buf, n);
+                if (out.size() > kScriptMaxBytes) {
+                    err = "脚本超过 64 MiB";
+                    return false;
+                }
+            }
+            if (n < sizeof(buf)) {
+                if (std::ferror(stdin)) { err = "读取 stdin 失败"; return false; }
+                break;
+            }
+        }
+        return true;
+    }
+    std::ifstream f(path, std::ios::in | std::ios::binary);
+    if (!f) { err = "打开脚本 " + path + " 失败: " + std::strerror(errno); return false; }
+    char buf[65536];
+    while (f) {
+        f.read(buf, sizeof(buf));
+        const std::streamsize n = f.gcount();
+        if (n > 0) {
+            out.append(buf, (size_t)n);
+            if (out.size() > kScriptMaxBytes) { err = "脚本超过 64 MiB"; return false; }
+        }
+    }
+    if (f.bad()) { err = "读取脚本 " + path + " 失败"; return false; }
+    return true;
+}
+
+/* §6.1 步骤 0：预解析整份脚本。任何错误 → 退出 2，零写入、不挂载写。 */
+static int script_preflight(const std::vector<std::string> &args, ScriptPlan &plan,
+                            ScriptFatal &fatal)
+{
+    auto fail = [&](const char *kind, uint64_t line, const std::string &cmd,
+                    const std::vector<std::string> &argv, const std::string &msg) {
+        fatal.set = true;
+        fatal.kind = kind;
+        fatal.line = line;
+        fatal.cmd = cmd;
+        fatal.argv = argv;
+        fatal.error = msg;
+        return 2;
+    };
+
+    if (args.size() != 1) {
+        return fail("usage", 0, "script", {},
+                    "用法: rfs_admin <image> script <file|->");
+    }
+
+    std::string src;
+    std::string rerr;
+    if (!script_read_source(args[0], src, rerr))
+        return fail("io", 0, "script", {args[0]}, rerr);
+
+    const size_t nul = src.find('\0');
+    if (nul != std::string::npos) {
+        uint64_t line = 1;
+        for (size_t i = 0; i < nul; ++i) if (src[i] == '\n') ++line;
+        return fail("parse", line, "", {},
+                    "脚本含 NUL 字节（第 " + std::to_string(line) + " 行）");
+    }
+
+    size_t pos = 0;
+    uint64_t lineno = 0;
+    bool first = true;
+    while (pos < src.size()) {
+        const size_t nl = src.find('\n', pos);
+        const size_t end = (nl == std::string::npos) ? src.size() : nl;
+        std::string line = src.substr(pos, end - pos);
+        ++lineno;
+        pos = (nl == std::string::npos) ? src.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+
+        if (first) {
+            first = false;
+            /* §4.2 shebang：存在时必须精确为 #!rfs-script v1 */
+            if (line.rfind("#!", 0) == 0 && line != "#!rfs-script v1") {
+                return fail("parse", lineno, "", {line},
+                            "不支持的 shebang（只接受 '#!rfs-script v1'）: " + line);
+            }
+        }
+
+        if (line.size() > kScriptMaxLine)
+            return fail("parse", lineno, "", {}, "单行超过 64 KiB");
+
+        /* 空行 / 仅空白；整行注释 = 首个非空白字节是 '#' */
+        size_t k = 0;
+        while (k < line.size() && (line[k] == ' ' || line[k] == '\t')) ++k;
+        if (k >= line.size() || line[k] == '#') continue;
+
+        std::vector<std::string> toks;
+        std::string terr;
+        if (!tokenize_script_line(line, toks, terr))
+            return fail("parse", lineno, "", {}, "词法错误: " + terr);
+        if (toks.empty()) continue;
+
+        const std::string cmd = toks[0];
+        std::vector<std::string> argv(toks.begin() + 1, toks.end());
+
+        if (!script_cmd_allowed(cmd))
+            return fail("parse", lineno, cmd, argv,
+                        "命令 '" + cmd + "' 不是写命令");
+
+        bool rm_batch = false;
+        bool rm_fail_fast = false;
+        for (const auto &t : argv) {
+            if (t == "--uid" || t == "--gid" || t == "--json" ||
+                t == "--readonly" || t == "--stdin" ||
+                t.rfind("--uid=", 0) == 0 || t.rfind("--gid=", 0) == 0) {
+                return fail("parse", lineno, cmd, argv,
+                            "脚本内不允许进程级/标准输入选项: " + t);
+            }
+            if (cmd == "rm") {
+                if (t == "--batch" || t.rfind("--batch=", 0) == 0) rm_batch = true;
+                if (t == "--fail-fast") rm_fail_fast = true;
+            }
+        }
+        if (cmd == "rm" && rm_batch && !rm_fail_fast) {
+            return fail("parse", lineno, cmd, argv,
+                        "rm --batch 在脚本内必须带 --fail-fast（脚本整体 fail-fast）");
+        }
+
+        if (plan.cmds.size() >= kScriptMaxCmds)
+            return fail("parse", lineno, cmd, argv, "脚本超过 1,000,000 条命令");
+
+        plan.cmds.push_back(ScriptCommand{lineno, cmd, std::move(argv)});
+    }
+    return 0;
+}
+
+/* 单一派发器：argv / script / 未来 serve 共用（§13.1） */
+static int dispatch_command(RavenFS_juvenile &fs, const std::string &cmd,
+                            const std::vector<std::string> &args)
+{
+    if (cmd == "info") return cmd_info(fs);
+    if (cmd == "df") return cmd_df(fs);
+    if (cmd == "ls") return cmd_ls(fs, args);
+    if (cmd == "stat") return cmd_stat(fs, args);
+    if (cmd == "tree") return cmd_tree(fs, args);
+    if (cmd == "cat") return cmd_cat(fs, args);
+    if (cmd == "get") return cmd_get(fs, args);
+    if (cmd == "hash") return cmd_hash(fs, args);
+    if (cmd == "audit") return cmd_audit(fs, args);
+    if (cmd == "vmcore") return cmd_vmcore(fs, args);
+    if (cmd == "find") return cmd_find(fs, args);
+    if (cmd == "mkdir") return cmd_mkdir(fs, args);
+    if (cmd == "put") return cmd_put(fs, args);
+    if (cmd == "rm") return cmd_rm(fs, args);
+    if (cmd == "cpout") return cmd_cpout(fs, args);
+    if (cmd == "cpin") return cmd_cpin(fs, args);
+    if (cmd == "truncate") return cmd_truncate(fs, args);
+    if (cmd == "chmod") return cmd_chmod(fs, args);
+    if (cmd == "chown") return cmd_chown(fs, args);
+    errf("未知命令: %s", cmd.c_str());
+    return 2;
+}
+
+/* §6.1 步骤 2-4：一次挂载内逐行执行已校验命令，fail-fast，JSONL 收尾。 */
+static int cmd_script_run(RavenFS_juvenile &fs, const ScriptPlan &plan,
+                          const std::string &image)
+{
+    GracefulSignalGuard sig_guard;
+    g_in_script = true;
+    g_script_capture = true;
+    g_interrupted = 0;
+
+    script_emit_begin(image, false);
+
+    const uint64_t total = (uint64_t)plan.cmds.size();
+    uint64_t ok_n = 0, failed_n = 0, stopped_line = 0, seq = 0;
+    bool interrupted = false;
+    const double t_begin = script_now_ms();
+
+    for (const auto &c : plan.cmds) {
+        if (g_interrupted) {
+            interrupted = true;
+            stopped_line = c.line;
+            std::fprintf(stderr,
+                         "rfs_admin: script: 收到中断信号，在第 %" PRIu64 " 行前停止\n",
+                         c.line);
+            break;
+        }
+        ++seq;
+        g_script_err.clear();
+
+        /* §6.3 命令执行期间 stdout → stderr，协议 fd 先保存后恢复。 */
+        std::fflush(stdout);
+        const int saved = ::dup(STDOUT_FILENO);
+        bool redirected = false;
+        if (saved >= 0 && ::dup2(STDERR_FILENO, STDOUT_FILENO) >= 0) redirected = true;
+
+        const double t0 = script_now_ms();
+        int rc;
+        if (saved >= 0) {
+            rc = dispatch_command(fs, c.cmd, c.argv);
+        } else {
+            errf("script: dup(stdout) 失败: %s", std::strerror(errno));
+            rc = 2;
+        }
+        const double t1 = script_now_ms();
+
+        std::fflush(stdout);
+        if (redirected) {
+            ::dup2(saved, STDOUT_FILENO);
+            ::close(saved);
+        } else if (saved >= 0) {
+            ::close(saved);
+        }
+
+        const bool ok = (rc == 0);
+        if (!ok) {
+            ++failed_n;
+            if (g_interrupted) interrupted = true;
+        } else {
+            ++ok_n;
+        }
+
+        const char *kind = ok ? nullptr : (g_interrupted ? "interrupt" : "exec");
+        std::string error;
+        if (!ok) {
+            error = g_script_err.empty()
+                        ? ("命令返回 " + std::to_string(rc))
+                        : g_script_err;
+        }
+        script_emit_result(seq, c, ok, rc, script_rc_name(rc), error, kind, t1 - t0);
+
+        if (!ok) {
+            stopped_line = c.line;
+            std::fprintf(stderr,
+                         "rfs_admin: script: 第 %" PRIu64 " 行 %s 失败（rc=%d），停止执行\n",
+                         c.line, c.cmd.c_str(), rc);
+            break;
+        }
+    }
+
+    if (g_interrupted && !interrupted) {
+        interrupted = true;
+        if (seq < total)      stopped_line = plan.cmds[seq].line;
+        else if (seq > 0)     stopped_line = plan.cmds[seq - 1].line;
+    }
+
+    const bool partial = interrupted || failed_n > 0;
+    script_emit_summary(total, ok_n, failed_n, interrupted, stopped_line, partial,
+                        script_now_ms() - t_begin);
+
+    g_script_capture = false;
+    g_in_script = false;
+    return (interrupted || failed_n > 0) ? 1 : 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
  * main
  * ═══════════════════════════════════════════════════════════════════ */
 static bool command_is_write(const std::string &cmd)
 {
     return cmd == "mkdir" || cmd == "put" || cmd == "rm" ||
            cmd == "cpin" || cmd == "truncate" ||
-           cmd == "chmod" || cmd == "chown";
+           cmd == "chmod" || cmd == "chown" || cmd == "script";
+}
+
+static bool command_is_known(const std::string &cmd)
+{
+    return command_is_write(cmd) ||
+           cmd == "info" || cmd == "df" || cmd == "ls" || cmd == "stat" ||
+           cmd == "tree" || cmd == "cat" || cmd == "get" || cmd == "hash" ||
+           cmd == "audit" || cmd == "vmcore" || cmd == "find" || cmd == "cpout";
 }
 
 int main(int argc, char **argv)
@@ -3154,37 +3627,50 @@ int main(int argc, char **argv)
     }
     const bool readonly = !is_write || g_readonly_flag;
 
+    /* script 先预解析、后挂载：词法/白名单错误时零写入（§6.1）。 */
+    ScriptPlan script_plan;
+    ScriptFatal script_fatal;
+    if (cmd == "script") {
+        const int pv = script_preflight(args, script_plan, script_fatal);
+        if (pv != 0) {
+            if (script_fatal.set) {
+                script_emit_fatal(script_fatal);
+                errf("script: %s", script_fatal.error.c_str());
+            }
+            return 2;
+        }
+        if (script_plan.cmds.empty()) {
+            /* 空脚本：无操作、不挂载写，直接退出 0（§3） */
+            script_emit_summary(0, 0, 0, false, 0, false, 0.0);
+            return 0;
+        }
+    }
+
+    if (!command_is_known(cmd)) {
+        errf("未知命令: %s", cmd.c_str());
+        usage(2);
+    }
+
     FsHandle h;
     std::string err;
     if (!mount_image(image, readonly, h, err)) {
+        if (cmd == "script") {
+            ScriptFatal f;
+            f.set = true;
+            f.kind = "mount";
+            f.error = err;
+            script_emit_fatal(f);
+        }
         errf("%s", err.c_str());
         return 2;
     }
     RavenFS_juvenile &fs = *h.fs;
 
     int rc = 0;
-    if (cmd == "info") rc = cmd_info(fs);
-    else if (cmd == "df") rc = cmd_df(fs);
-    else if (cmd == "ls") rc = cmd_ls(fs, args);
-    else if (cmd == "stat") rc = cmd_stat(fs, args);
-    else if (cmd == "tree") rc = cmd_tree(fs, args);
-    else if (cmd == "cat") rc = cmd_cat(fs, args);
-    else if (cmd == "get") rc = cmd_get(fs, args);
-    else if (cmd == "hash") rc = cmd_hash(fs, args);
-    else if (cmd == "audit") rc = cmd_audit(fs, args);
-    else if (cmd == "vmcore") rc = cmd_vmcore(fs, args);
-    else if (cmd == "find") rc = cmd_find(fs, args);
-    else if (cmd == "mkdir") rc = cmd_mkdir(fs, args);
-    else if (cmd == "put") rc = cmd_put(fs, args);
-    else if (cmd == "rm") rc = cmd_rm(fs, args);
-    else if (cmd == "cpout") rc = cmd_cpout(fs, args);
-    else if (cmd == "cpin") rc = cmd_cpin(fs, args);
-    else if (cmd == "truncate") rc = cmd_truncate(fs, args);
-    else if (cmd == "chmod") rc = cmd_chmod(fs, args);
-    else if (cmd == "chown") rc = cmd_chown(fs, args);
-    else {
-        errf("未知命令: %s", cmd.c_str());
-        usage(2);
+    if (cmd == "script") {
+        rc = cmd_script_run(fs, script_plan, image);
+    } else {
+        rc = dispatch_command(fs, cmd, args);
     }
 
     /* 正常离开作用域 = 提交（写挂载 all_sycn + 位图回写 + SB 时间戳）。 */
