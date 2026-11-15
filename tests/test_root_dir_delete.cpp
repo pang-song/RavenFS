@@ -276,6 +276,132 @@ int main(int argc, char **argv) {
         CHECK(r == RC_ERR_NOT_FOUND, "rm(\"f00000\") 删空后 → %s (expect NOT_FOUND)", rc_name(r));
     }
 
+    /* ══ Phase 2D：子目录树删除收缩（D2 回归，2026-11-15） ══
+     * 根目录树删除早已覆盖，但 dir_rm_dentry 的阶段二收尾曾误用类成员
+     * root_dentry_blk（恒为根目录 inode 0 的树根）而非被删目录自己的树根：
+     * 子目录删到「根内部只剩 1 孩子」时不收缩 → audit btree_bad；若误收缩
+     * 还会把根目录的内存缓存指向子目录树根。此处定向复现并验证。 */
+    printf("\n--- Phase 2D: 子目录树删除收缩（D2 回归） ---\n");
+    {
+        const int sub_n = 500;
+        char sn[64];
+        uint64_t sub_inum = 0;
+        result_code_t r = fs.dir_insert_dentry(RFS_ROOT_INODE_IDX, "subd", INODE_TYPE_DIR);
+        CHECK(r == RC_OK, "子目录 subd 创建 → %s", rc_name(r));
+        r = fs.dir_lookup(RFS_ROOT_INODE_IDX, "subd", &sub_inum);
+        CHECK(r == RC_OK, "lookup subd → inum=%llu rc=%s",
+              (unsigned long long)sub_inum, rc_name(r));
+
+        /* 根目录树根缓存基线（插入 subd 之后取，避免根叶分裂干扰） */
+        const uint64_t root0_blk = fs.root_dentry_blk;
+        uint64_t root_inode_root = 0;
+        {
+            InodeSession rs(fs.inode_io, RFS_ROOT_INODE_IDX);
+            if (rs) root_inode_root = rs.inode->data_root;
+        }
+        CHECK(root0_blk == root_inode_root,
+              "root_dentry_blk 与根 inode data_root 一致（%llu == %llu）",
+              (unsigned long long)root0_blk, (unsigned long long)root_inode_root);
+
+        bool sok = true;
+        for (int i = 0; i < sub_n; i++) {
+            snprintf(sn, sizeof(sn), "file%03d.txt", i);
+            r = fs.dir_insert_dentry(sub_inum, sn, INODE_TYPE_REGULAR);
+            if (r != RC_OK) { sok = false; printf("  sub insert %s 失败: %s\n", sn, rc_name(r)); break; }
+        }
+        CHECK(sok, "子目录插入 %d 条全成功", sub_n);
+        /* dentry_new_root_inner 建子目录新根时不得污染根目录缓存 */
+        CHECK(fs.root_dentry_blk == root0_blk,
+              "子目录插入后 root_dentry_blk 未被污染（%llu == %llu）",
+              (unsigned long long)fs.root_dentry_blk, (unsigned long long)root0_blk);
+
+        uint64_t sub_root_before = 0;
+        { InodeSession ss(fs.inode_io, sub_inum); if (ss) sub_root_before = ss.inode->data_root; }
+        {
+            dir_flush_caches(fs);   /* self_reliat：节点可能仍驻留写回缓存 */
+            DirTreeStat st;
+            dir_verify_node(fs, sub_root_before, PTR_INVALID, st);
+            CHECK(st.ok && st.inner_count >= 1,
+                  "子目录已是多层树（leaf=%llu inner=%llu）",
+                  (unsigned long long)st.leaf_count, (unsigned long long)st.inner_count);
+        }
+
+        /* 复现事故形态：500 条 → 乱序删 400 条（剩 100 条，约两叶）。
+         * 合并路径会留下「子目录根内部节点 entry_count==1」的残留形态，
+         * 且不一定置 need_parent_balance —— 旧实现只在这一收尾处用错根，
+         * 因此只有此形态能暴露 D2（全删通常由循环内的正确收缩兜住）。 */
+        const int del_n = 400;
+        std::mt19937 rng(20261115u);
+        std::vector<int> order(sub_n);
+        for (int i = 0; i < sub_n; i++) order[i] = i;
+        std::shuffle(order.begin(), order.end(), rng);
+        bool dok = true;
+        for (int k = 0; k < del_n; k++) {
+            snprintf(sn, sizeof(sn), "file%03d.txt", order[k]);
+            r = fs.dir_rm_dentry(sub_inum, sn, false);
+            if (r != RC_OK) { dok = false; printf("  sub rm %s 失败: %s\n", sn, rc_name(r)); break; }
+        }
+        CHECK(dok, "子目录乱序删除 %d 全成功", del_n);
+
+        /* ① 子目录树根不得是「内部节点仅 1 孩子」（旧实现残留形态） */
+        uint64_t sub_root_after = 0;
+        { InodeSession ss(fs.inode_io, sub_inum); if (ss) sub_root_after = ss.inode->data_root; }
+        dir_flush_caches(fs);   /* self_reliat：脏节点先落盘再直读校验 */
+        bool root_shape_ok = false;
+        {
+            alignas(Bptree_ddentry_inner_node_t) uint8_t rbuf[8192];
+            if (fs.read_buff(sub_root_after, 2, rbuf) == RC_OK) {
+                Bptree_meta_t *m = (Bptree_meta_t *)rbuf;
+                root_shape_ok = !RFS_PP_IS_INNER(m->parent_ptr) ||
+                                RFS_PP_COUNT(m->parent_ptr) != 1;
+            }
+        }
+        CHECK(root_shape_ok, "子目录树根不是「内部节点仅 1 孩子」（blk=%llu）",
+              (unsigned long long)sub_root_after);
+        {
+            DirTreeStat st;
+            dir_verify_node(fs, sub_root_after, PTR_INVALID, st);
+            CHECK(st.ok && st.entries == (uint64_t)(sub_n - del_n),
+                  "子目录树结构完整且剩 %d 条（entries=%llu）",
+                  sub_n - del_n, (unsigned long long)st.entries);
+        }
+        /* ② 根目录树根缓存不得被子目录收缩污染 */
+        CHECK(fs.root_dentry_blk == root0_blk,
+              "子目录删除后 root_dentry_blk 未被污染（%llu == %llu）",
+              (unsigned long long)fs.root_dentry_blk, (unsigned long long)root0_blk);
+        /* ③ 根目录自身仍可正常 lookup */
+        uint64_t tmp_inum = 0;
+        CHECK(fs.dir_lookup(RFS_ROOT_INODE_IDX, "subd", &tmp_inum) == RC_OK && tmp_inum == sub_inum,
+              "根目录 lookup subd 仍正常（inum=%llu）", (unsigned long long)tmp_inum);
+        /* ④ 审计全净（旧实现此处 btree_bad=1：根内部仅 1 孩子） */
+        if (audit_ok) CHECK(audit_clean(fs, "subdir-delete-shrink") == 0,
+                            "audit_dfs_root 全净 (子目录部分删除)");
+
+        /* ⑤ 删空后仍须收缩为根叶 */
+        for (int k = del_n; k < sub_n; k++) {
+            snprintf(sn, sizeof(sn), "file%03d.txt", order[k]);
+            r = fs.dir_rm_dentry(sub_inum, sn, false);
+            if (r != RC_OK) { dok = false; printf("  sub rm %s 失败: %s\n", sn, rc_name(r)); break; }
+        }
+        CHECK(dok, "子目录剩余 %d 条全删成功", sub_n - del_n);
+        { InodeSession ss(fs.inode_io, sub_inum); if (ss) sub_root_after = ss.inode->data_root; }
+        dir_flush_caches(fs);
+        {
+            DirTreeStat st;
+            dir_verify_node(fs, sub_root_after, PTR_INVALID, st);
+            CHECK(st.ok && st.leaf_count == 1 && st.inner_count == 0,
+                  "子目录删空收缩回根叶（leaf=%llu inner=%llu，expect 1/0）",
+                  (unsigned long long)st.leaf_count, (unsigned long long)st.inner_count);
+        }
+        if (audit_ok) CHECK(audit_clean(fs, "subdir-delete-empty") == 0,
+                            "audit_dfs_root 全净 (子目录删空)");
+
+        r = fs.root_dir_rm_dentry("subd", true);
+        CHECK(r == RC_OK, "清理 subd → %s", rc_name(r));
+        if (audit_ok) CHECK(audit_clean(fs, "subdir-cleanup") == 0,
+                            "audit_dfs_root 全净 (清理 subd)");
+    }
+
     /* ══ Phase 2S：大规模长名乱序压测（可选；long_stress_n>0） ══
      * 固定种子乱序全插 N 条唯一长名（41..552B）→ 峰值 audit（中途）→
      * 重新洗牌全乱序删 → 删空 audit。压名字数据面 fr + dentry 树分裂合并

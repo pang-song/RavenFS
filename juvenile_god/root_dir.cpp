@@ -368,8 +368,12 @@ result_code_t RavenFS_juvenile::dir_rm_dentry(uint64_t inode_idx, const char *na
             }
 
             /* 阶段二收尾：合并路径可能留下“根内部节点 entry_count==1”
-             * 的残留形态（根不置 need_balance），统一收缩。 */
-            try_root_shrink(root_dentry_blk);
+             * 的残留形态（根不置 need_balance），统一收缩。
+             * 2026-11-15 修（D2）：此处必须收缩**被删目录自己**的树根
+             * dentry_root_idx，而不是类成员 root_dentry_blk（= 根目录 inode 0
+             * 的树根）。用错根会导致子目录树残留 1 孩子根 → audit
+             * btree_bad，且收缩时还会污染根目录的内存缓存。 */
+            try_root_shrink(dentry_root_idx);
         }
     }
 

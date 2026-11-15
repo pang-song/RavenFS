@@ -353,6 +353,9 @@ result_code_t RavenFS_juvenile::dentry_new_root_inner(uint64_t low_blk, uint64_t
         ri->ddentry_Bptree_root = new_root_blk;
         rs.dirty();
     }
-    root_dentry_blk = new_root_blk;
+    /* 2026-11-15 修（D2 连带）：root_dentry_blk 仅缓存根目录（inode 0）树根；
+     * 子目录分裂建新根时不得覆盖成员缓存。 */
+    if (root_inode_idx == RFS_ROOT_INODE_IDX)
+        root_dentry_blk = new_root_blk;
     return RC_OK;
 }

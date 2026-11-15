@@ -398,7 +398,11 @@ result_code_t RavenFS_juvenile::dentry_root_shrink(uint64_t root_blk, uint64_t r
         ri->ddentry_Bptree_root = child_blk;
         rs.dirty();
     }
-    root_dentry_blk = child_blk;
+    /* 2026-11-15 修（D2）：root_dentry_blk 只是**根目录（inode 0）**树根的
+     * 内存缓存。收缩子目录树时若无条件覆盖，后续对根目录的操作会读到子目录
+     * 的树根。仅当目标 inode 就是根目录时才更新成员缓存。 */
+    if (root_inode_idx == RFS_ROOT_INODE_IDX)
+        root_dentry_blk = child_blk;
 
     /* ── 释放旧根（恒 2 块） ── */
     block_free(root_blk, 2);

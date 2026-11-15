@@ -757,7 +757,9 @@ private:
      *   - root_blk 不是根 → RC_ERR_STATE（调用者用错）
      *   - 成功：孩子 is_root_node=1、parent_ptr.ptr=inode_idx（"."）、
      *     叶子则 ptrs[1]=inode_idx（".." 孤儿自指）/ptrs[2]=PTR_INVALID，
-     *     更新 root inode.data_root、root_dentry_blk、释放旧根 2 块 */
+     *     更新 root inode.data_root、释放旧根 2 块；仅当
+     *     root_inode_idx == RFS_ROOT_INODE_IDX 时同步成员缓存
+     *     root_dentry_blk（它只代表根目录 inode 0 的树根） */
     result_code_t dentry_root_shrink(uint64_t root_blk, uint64_t root_inode_idx);
     /* 分裂后新建根内部节点（低/高两个子节点提升为新根的 hints[0]/[1]）：
      * 分配 2 块 → meta 初始化 → 填充 hints → 更新两子节点父指针 → 写回
