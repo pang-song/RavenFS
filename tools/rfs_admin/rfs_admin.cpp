@@ -24,10 +24,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cinttypes>
+#include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iostream>
 #include <memory>
 #include <set>
 #include <string>
@@ -133,6 +136,9 @@ static bool ptr_invalid(uint64_t p) { return p == kPtrInvalid52 || p == PTR_INVA
         "  mkdir [-p] <path>                       创建目录\n"
         "  put <hostfile> <fspath> [--force] [--mkdirs]\n"
         "  rm [-r] [--shred] <path>                删除（目录须 -r）\n"
+        "  rm [-r] [--shred] --batch <list>        批量删除：一次挂载循环处理清单\n"
+        "  rm [-r] [--shred] --stdin               批量删除：从 stdin 逐行读路径\n"
+        "     [--fail-fast] [--progress N]         失败默认继续；进度每 N 条（默认 1000）\n"
         "  cpout <fspath> <hostdir> [--force]      递归导出目录内容\n"
         "  cpin <hostdir> <fspath> [--force]       递归导入目录内容（symlink 跳过）\n"
         "  truncate <path> <size>\n"
@@ -2206,11 +2212,44 @@ static int cmd_put(RavenFS_juvenile &fs, const std::vector<std::string> &args)
 }
 
 /* ═══════════════════════════════════════════════════════════════════
+ * rm 批量模式的中断收尾
+ *
+ * 写挂载的唯一提交点是 fs 正常析构（all_sycn + 位图回写 + SB 时间戳）。
+ * 批量删除如果被 Ctrl-C 直接打死，进程来不及析构 → 已释放的块/inode
+ * 在盘面位图上仍是 used（audit 视为泄漏）。因此在批量模式安装
+ * SIGINT/SIGTERM 处理器：只置标志，循环在条目边界优雅退出，让
+ * main() 走正常 close_fs() 提交，保证 Ctrl-C 后镜像 audit 无新增 bad。
+ * ═══════════════════════════════════════════════════════════════════ */
+static volatile sig_atomic_t g_rm_interrupted = 0;
+static void rm_on_signal(int) { g_rm_interrupted = 1; }
+
+struct RmSignalGuard {
+    struct sigaction old_int{}, old_term{};
+    bool active = false;
+    RmSignalGuard() {
+        struct sigaction sa{};
+        sa.sa_handler = rm_on_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;   /* 不 SA_RESTART：stdin 阻塞读可被 Ctrl-C 打断 */
+        if (::sigaction(SIGINT, &sa, &old_int) == 0 &&
+            ::sigaction(SIGTERM, &sa, &old_term) == 0) {
+            active = true;
+        }
+    }
+    ~RmSignalGuard() {
+        if (!active) return;
+        ::sigaction(SIGINT, &old_int, nullptr);
+        ::sigaction(SIGTERM, &old_term, nullptr);
+    }
+};
+
+/* ═══════════════════════════════════════════════════════════════════
  * rm
  * ═══════════════════════════════════════════════════════════════════ */
 static bool rm_recursive(RavenFS_juvenile &fs, uint64_t parent, const std::string &name,
                          bool shred, std::string &err)
 {
+    if (g_rm_interrupted) { err = "被用户中断"; return false; }
     uint64_t inum = 0;
     result_code_t lr = fs.dir_lookup(parent, name.c_str(), &inum);
     if (lr != RC_OK) {
@@ -2224,6 +2263,7 @@ static bool rm_recursive(RavenFS_juvenile &fs, uint64_t parent, const std::strin
         std::string derr;
         if (!read_dir(fs, inum, entries, derr)) { err = derr; return false; }
         for (const auto &e : entries) {
+            if (g_rm_interrupted) { err = "被用户中断"; return false; }
             if (!rm_recursive(fs, inum, e.name, shred, err)) return false;
         }
         result_code_t rr = fs.dir_rm_dentry(parent, name.c_str(), shred);
@@ -2249,14 +2289,142 @@ static bool rm_recursive(RavenFS_juvenile &fs, uint64_t parent, const std::strin
     return true;
 }
 
+enum class RmOutcome { Ok, NotFound, Failed };
+
+/* 单路径删除（rm 单条 / 批量共用）：路径校验、逐级权限、lookup、递归。
+ * 成功时 *removed_dir 标记本次删掉的是目录（批量模式用于父目录先删的跳过判定）。
+ * 不打印；失败原因写入 err（含 RC_* 名称）。 */
+static RmOutcome rm_one(RavenFS_juvenile &fs, const std::string &path,
+                        bool recursive, bool shred, std::string &err,
+                        bool *removed_dir = nullptr)
+{
+    if (removed_dir) *removed_dir = false;
+
+    std::vector<std::string> comps;
+    if (!split_path(path, comps, err)) return RmOutcome::Failed;
+    if (comps.empty()) { err = "拒绝删除根目录 /"; return RmOutcome::Failed; }
+
+    uint64_t parent = fs.root_inum;
+    std::string prefix;
+    for (size_t i = 0; i + 1 < comps.size(); ++i) {
+        InodeInfo di;
+        if (!read_inode(fs, parent, di)) {
+            err = "读取父目录 inode 失败: " + (prefix.empty() ? "/" : prefix);
+            return RmOutcome::Failed;
+        }
+        if (!need_perm(di, 1, prefix.empty() ? "/" : prefix, "进入目录", &err))
+            return RmOutcome::Failed;
+        uint64_t child = 0;
+        result_code_t rc = fs.dir_lookup(parent, comps[i].c_str(), &child);
+        if (rc == RC_ERR_NOT_FOUND) {
+            err = "父路径不存在: " + (prefix.empty() ? "/" : prefix) + "/" + comps[i];
+            return RmOutcome::NotFound;
+        }
+        if (rc != RC_OK) {
+            err = "lookup(" + (prefix.empty() ? "/" : prefix) + "/" + comps[i] +
+                  ") → " + rc_name(rc);
+            return RmOutcome::Failed;
+        }
+        InodeInfo ii;
+        if (!read_inode(fs, child, ii) || !ii.is_dir()) {
+            err = "父路径不是目录: " + (prefix.empty() ? "/" : prefix) + "/" + comps[i];
+            return RmOutcome::Failed;
+        }
+        prefix += "/" + comps[i];
+        parent = child;
+    }
+    {
+        InodeInfo di;
+        if (!read_inode(fs, parent, di)) {
+            err = "读取父目录 inode 失败: " + (prefix.empty() ? "/" : prefix);
+            return RmOutcome::Failed;
+        }
+        if (!need_perm(di, 3, prefix.empty() ? "/" : prefix, "删除目录项（需写+搜索）", &err))
+            return RmOutcome::Failed;
+    }
+    const std::string &name = comps.back();
+    uint64_t inum = 0;
+    result_code_t lr = fs.dir_lookup(parent, name.c_str(), &inum);
+    if (lr == RC_ERR_NOT_FOUND) { err = "RC_ERR_NOT_FOUND"; return RmOutcome::NotFound; }
+    if (lr != RC_OK) { err = "lookup(" + name + ") → " + rc_name(lr); return RmOutcome::Failed; }
+    InodeInfo ii;
+    if (!read_inode(fs, inum, ii)) { err = "读取 inode 失败: " + path; return RmOutcome::Failed; }
+
+    if (ii.is_dir() && !recursive) {
+        err = path + " 是目录（非空/空目录均需 -r）";
+        return RmOutcome::Failed;
+    }
+    if (ii.is_dir()) {
+        if (!need_perm(ii, 4, path, "递归删除需列目录", &err)) return RmOutcome::Failed;
+        if (removed_dir) *removed_dir = true;
+        if (!rm_recursive(fs, parent, name, shred, err)) return RmOutcome::Failed;
+        return RmOutcome::Ok;
+    }
+
+    result_code_t rr = fs.dir_rm_dentry(parent, name.c_str(), shred);
+    if (rr == RC_ERR_NOT_SUPPORTED) {
+        err = "rm_dentry(" + name + ") → RC_ERR_NOT_SUPPORTED（树删已生效，inode 孤儿待 fsck）";
+        return RmOutcome::Failed;
+    }
+    if (rr != RC_OK) {
+        err = "rm_dentry(" + name + ") → " + rc_name(rr);
+        return RmOutcome::Failed;
+    }
+    return RmOutcome::Ok;
+}
+
+/* 规范化路径（split_path 后的分量拼回），用于「父目录已整棵删除」的前缀判定。 */
+static std::string canonical_path(const std::vector<std::string> &comps)
+{
+    std::string out;
+    for (const auto &c : comps) { out += '/'; out += c; }
+    return out.empty() ? "/" : out;
+}
+
+/* path 是否严格位于 dir 之下（/a/b 在 /a 下；/ab 不算）。 */
+static bool path_under(const std::string &path, const std::string &dir)
+{
+    if (path.size() <= dir.size()) return false;
+    if (path.compare(0, dir.size(), dir) != 0) return false;
+    return path[dir.size()] == '/';
+}
+
 static int cmd_rm(RavenFS_juvenile &fs, const std::vector<std::string> &args)
 {
     bool recursive = false, shred = false;
+    bool batch = false, use_stdin = false, fail_fast = false;
+    std::string batch_file;
+    uint64_t progress_n = 1000;
     std::string path;
-    for (const auto &a : args) {
+    for (size_t ai = 0; ai < args.size(); ++ai) {
+        const std::string &a = args[ai];
         if (a == "-r" || a == "-R" || a == "--recursive") recursive = true;
         else if (a == "--shred") shred = true;
-        else if (a.size() > 1 && a[0] == '-' && a[1] != '-') {
+        else if (a == "--stdin") use_stdin = true;
+        else if (a == "--fail-fast") fail_fast = true;
+        else if (a == "--batch") {
+            if (ai + 1 >= args.size()) { errf("rm: --batch 需要文件路径"); return 2; }
+            batch = true; batch_file = args[++ai];
+        } else if (a.rfind("--batch=", 0) == 0) {
+            batch = true; batch_file = a.substr(8);
+        } else if (a == "--progress") {
+            if (ai + 1 >= args.size()) { errf("rm: --progress 需要条数（0=关闭）"); return 2; }
+            char *end = nullptr;
+            errno = 0;
+            unsigned long long v = std::strtoull(args[++ai].c_str(), &end, 10);
+            if (errno || end == args[ai].c_str() || *end != '\0') {
+                errf("rm: --progress 需要非负整数"); return 2;
+            }
+            progress_n = v;
+        } else if (a.rfind("--progress=", 0) == 0) {
+            char *end = nullptr;
+            errno = 0;
+            unsigned long long v = std::strtoull(a.c_str() + 11, &end, 10);
+            if (errno || end == a.c_str() + 11 || *end != '\0') {
+                errf("rm: --progress 需要非负整数"); return 2;
+            }
+            progress_n = v;
+        } else if (a.size() > 1 && a[0] == '-' && a[1] != '-') {
             for (size_t i = 1; i < a.size(); ++i) {
                 if (a[i] == 'r' || a[i] == 'R') recursive = true;
                 else { errf("rm: 未知选项 -%c", a[i]); return 2; }
@@ -2271,73 +2439,112 @@ static int cmd_rm(RavenFS_juvenile &fs, const std::vector<std::string> &args)
             return 2;
         }
     }
-    if (path.empty()) { errf("用法: rm [-r] [--shred] <path>"); return 2; }
 
-    std::vector<std::string> comps;
+    if (batch && use_stdin) { errf("rm: --batch 与 --stdin 不能同时使用"); return 2; }
+    if (batch && batch_file.empty()) { errf("rm: --batch 需要文件路径"); return 2; }
+    if ((batch || use_stdin) && !path.empty()) {
+        errf("rm: 批量模式不接受位置路径（清单来自 %s）",
+             batch ? batch_file.c_str() : "stdin");
+        return 2;
+    }
+
+    /* ── 批量模式：一次挂载内循环删除（D1） ── */
+    if (batch || use_stdin) {
+        RmSignalGuard sig_guard;   /* Ctrl-C：置标志 → 优雅退出 → 正常析构提交 */
+        g_rm_interrupted = 0;
+        std::ifstream bf;
+        if (batch) {
+            bf.open(batch_file, std::ios::in | std::ios::binary);
+            if (!bf) {
+                errf("rm --batch: 打开 %s 失败: %s", batch_file.c_str(), std::strerror(errno));
+                return 2;
+            }
+        }
+        std::istream &in = batch ? static_cast<std::istream &>(bf) : std::cin;
+        const uint64_t free_before = fs.allocator ? fs.allocator->block_free_total() : 0;
+        std::vector<std::string> removed_dirs;   /* 已整棵删除的目录（规范化路径） */
+        uint64_t total = 0, ok_n = 0, fail_n = 0, skip_n = 0;
+        bool aborted = false;
+        std::string line;
+        while (!aborted && !g_rm_interrupted && std::getline(in, line)) {
+            if (g_rm_interrupted) break;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            total++;
+
+            std::vector<std::string> comps;
+            std::string perr;
+            const bool path_ok = split_path(line, comps, perr);
+            if (!path_ok || comps.empty()) {
+                fail_n++;
+                std::fprintf(stderr, "rm: [%llu] %s\n", (unsigned long long)total,
+                             path_ok ? "拒绝删除根目录 /" : perr.c_str());
+                if (fail_fast) aborted = true;
+            } else {
+                const std::string canon = canonical_path(comps);
+                bool covered = false;
+                for (const auto &d : removed_dirs) {
+                    if (path_under(canon, d)) { covered = true; break; }
+                }
+                if (covered) {
+                    /* 父目录已被 -r 整棵删除：后续子路径按 NOT_FOUND 静默跳过 */
+                    skip_n++;
+                } else {
+                    std::string rerr;
+                    bool was_dir = false;
+                    RmOutcome out = rm_one(fs, line, recursive, shred, rerr, &was_dir);
+                    if (out == RmOutcome::Ok) {
+                        ok_n++;
+                        if (was_dir) removed_dirs.push_back(canon);
+                    } else {
+                        fail_n++;
+                        std::fprintf(stderr, "rm: [%llu] %s: %s\n",
+                                     (unsigned long long)total, line.c_str(), rerr.c_str());
+                        if (fail_fast) aborted = true;
+                    }
+                }
+            }
+            if (progress_n && total % progress_n == 0) {
+                std::fprintf(stderr,
+                             "rm: 进度 %llu（ok=%llu failed=%llu skipped=%llu）\n",
+                             (unsigned long long)total, (unsigned long long)ok_n,
+                             (unsigned long long)fail_n, (unsigned long long)skip_n);
+            }
+        }
+        if (g_rm_interrupted) {
+            std::fprintf(stderr,
+                         "rm: 收到中断信号，停止处理并正常提交（已处理 %llu 条）\n",
+                         (unsigned long long)total);
+        } else if (in.bad()) {
+            errf("rm: 读取清单失败（已处理 %llu 条）", (unsigned long long)total);
+            return 2;
+        }
+        const uint64_t free_after = fs.allocator ? fs.allocator->block_free_total() : 0;
+        std::fprintf(stderr,
+                     "rm: 批量%s total=%llu ok=%llu failed=%llu skipped=%llu "
+                     "free_blocks %llu → %llu (+%llu)\n",
+                     g_rm_interrupted ? "（中断，已提交）"
+                                      : (aborted ? "（--fail-fast 中止）" : "完成"),
+                     (unsigned long long)total, (unsigned long long)ok_n,
+                     (unsigned long long)fail_n, (unsigned long long)skip_n,
+                     (unsigned long long)free_before, (unsigned long long)free_after,
+                     (unsigned long long)(free_after >= free_before
+                                          ? free_after - free_before : 0));
+        if (g_rm_interrupted) return 1;
+        return fail_n ? 1 : 0;
+    }
+
+    if (path.empty()) { errf("用法: rm [-r] [--shred] <path> | rm --batch <list> [-r]"); return 2; }
+
+    const uint64_t before = fs.allocator ? fs.allocator->block_free_total() : 0;
     std::string err;
-    if (!split_path(path, comps, err)) { errf("%s", err.c_str()); return 2; }
-    if (comps.empty()) { errf("rm: 拒绝删除根目录 /"); return 2; }
-
-    uint64_t parent = fs.root_inum;
-    std::string prefix;
-    for (size_t i = 0; i + 1 < comps.size(); ++i) {
-        InodeInfo di;
-        if (!read_inode(fs, parent, di) ||
-            !need_perm(di, 1, prefix.empty() ? "/" : prefix, "进入目录")) return 2;
-        uint64_t child = 0;
-        result_code_t rc = fs.dir_lookup(parent, comps[i].c_str(), &child);
-        if (rc != RC_OK) {
-            errf("rm: %s → %s", path.c_str(), rc_name(rc));
-            return 2;
-        }
-        InodeInfo ii;
-        if (!read_inode(fs, child, ii) || !ii.is_dir()) {
-            errf("rm: 父路径不是目录: %s", comps[i].c_str());
-            return 2;
-        }
-        prefix += "/" + comps[i];
-        parent = child;
-    }
-    {
-        InodeInfo di;
-        if (!read_inode(fs, parent, di) ||
-            !need_perm(di, 3, prefix.empty() ? "/" : prefix, "删除目录项（需写+搜索）"))
-            return 2;
-    }
-    const std::string &name = comps.back();
-    uint64_t inum = 0;
-    result_code_t lr = fs.dir_lookup(parent, name.c_str(), &inum);
-    if (lr != RC_OK) {
-        errf("rm: %s → %s", path.c_str(), rc_name(lr));
-        return 2;
-    }
-    InodeInfo ii;
-    if (!read_inode(fs, inum, ii)) { errf("rm: 读取 inode 失败"); return 2; }
-
-    if (ii.is_dir() && !recursive) {
-        errf("rm: %s 是目录（非空/空目录均需 -r）", path.c_str());
-        return 2;
-    }
-    if (ii.is_dir() && !need_perm(ii, 4, path, "递归删除需列目录")) return 2;
-
-    uint64_t before = fs.allocator ? fs.allocator->block_free_total() : 0;
-    bool ok;
-    if (ii.is_dir()) {
-        ok = rm_recursive(fs, parent, name, shred, err);
-    } else {
-        result_code_t rr = fs.dir_rm_dentry(parent, name.c_str(), shred);
-        ok = (rr == RC_OK);
-        if (rr == RC_ERR_NOT_SUPPORTED) {
-            err = "rm_dentry(" + name + ") → RC_ERR_NOT_SUPPORTED（树删已生效，inode 孤儿待 fsck）";
-        } else if (rr != RC_OK) {
-            err = "rm_dentry(" + name + ") → " + rc_name(rr);
-        }
-    }
-    if (!ok) {
+    bool was_dir = false;
+    RmOutcome out = rm_one(fs, path, recursive, shred, err, &was_dir);
+    if (out != RmOutcome::Ok) {
         errf("rm %s: %s", path.c_str(), err.c_str());
         return 2;
     }
-    uint64_t after = fs.allocator ? fs.allocator->block_free_total() : 0;
+    const uint64_t after = fs.allocator ? fs.allocator->block_free_total() : 0;
     std::printf("rm: removed %s (%s)  free_blocks %" PRIu64 " → %" PRIu64
                 " (+%" PRIu64 ")\n",
                 path.c_str(), shred ? "shred" : "unlink", before, after,

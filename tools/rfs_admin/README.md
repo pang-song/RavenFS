@@ -147,6 +147,8 @@ inode 访问：
 | `mkdir [-p] <path>` | 逐级创建；已存在且是目录 = 成功；同名文件 = 错 |
 | `put <hostfile> <fspath> [--force] [--mkdirs]` | 1 MiB 块流式写；目标已存在默认报错；`--force` 先 truncate(0) |
 | `rm [-r] [--shred] <path>` | 文件直接删；目录必须 `-r`（后序递归删空）；`--shred` 释放前清零；打印空闲块差值 |
+| `rm [-r] [--shred] --batch <list>` | 批量删除：**一次挂载**内按清单逐行处理（每行一个路径）；目录仍须 `-r` |
+| `rm [-r] [--shred] --stdin` | 同上，清单来自 stdin；可 `--fail-fast`、`--progress N` |
 | `cpout <fspath> <hostdir> [--force]` | 递归导出目录**内容**到 hostdir；文件导出为 `<hostdir>/<basename>` |
 | `cpin <hostdir> <fspath> [--force]` | 递归导入 hostdir 的**内容**；symlink / 特殊文件跳过并告警；只处理普通文件与目录 |
 | `truncate <path> <size>` | 截断/扩展普通文件（扩展为稀疏零） |
@@ -158,10 +160,40 @@ inode 访问：
 - `rm /`、`rm -r /` 一律拒绝。
 - 所有路径分量中的 `..` 一律拒绝（含 `cpin` 目标）。
 - 镜像已被内核挂载 → `RC_ERR_BUSY`，明确提示先 umount / 换副本。
-- 失败操作打印具体 path + `RC_*` 名称，不静默跳过。
+- 失败操作打印具体 path + `RC_*` 名称，不静默跳过（唯一例外见 §4.2：
+  批量 `-r` 中父目录已被整棵删除后的子路径按 `NOT_FOUND` 跳过）。
 
-退出码：`0` 成功；`1` = `audit` 有 bad，或 `vmcore --verify` 校验失败；
-`2` = 用法 / I/O / 挂载 / 路径错误。
+退出码：`0` 成功；`1` = `audit` 有 bad、`vmcore --verify` 校验失败、批量删除
+有失败条目或被 Ctrl-C 中断（已正常提交）；`2` = 用法 / I/O / 挂载 / 路径错误。
+
+### 4.2 批量 / 递归删除（`rm --batch` / `--stdin`）
+
+`cpin` 能一次挂载递归导入整棵树，`rm` 也要能对称地批量删除——否则删 48,570
+个文件就是 48,570 次挂载（实测 18 分 55 秒，99% 时间耗在重复挂载）。
+
+```bash
+# 清单文件：每行一个路径（空行忽略，行尾 \r 自动去掉；不做注释/通配展开）
+rfs_admin img rm --batch paths.txt
+rfs_admin img rm --batch paths.txt -r --shred --progress 500
+find ... | rfs_admin img rm --stdin -r
+```
+
+契约：
+
+- **一次挂载**内循环删除，复用单条 `rm` 的路径校验 / 权限 / 递归逻辑；
+- 每条仍拒绝 `/` 与 `..`（记为失败条目，不中止整批）；
+- **顺序无关**：父目录已由 `-r` 整棵删除时，后续子路径按 `RC_ERR_NOT_FOUND`
+  静默跳过并计入 `skipped`（避免误报）；
+- 失败策略：默认 `continue`（逐条打印 path + `RC_*`，退出 1）；
+  `--fail-fast` 首个失败即停；
+- 进度：每 N 条（默认 1000，`--progress 0` 关闭）往 stderr 打一行；
+- 结束打印 `total / ok / failed / skipped / free_blocks` 汇总；
+- **Ctrl-C 安全**：SIGINT/SIGTERM 只置标志，循环在条目边界优雅退出，
+  由 `close_fs()` 正常提交位图/fr/SB —— 重挂载 `audit` 无新增 bad；
+- 退出码：`0` 全部成功；`1` 有失败条目或被中断；`2` 用法/挂载失败。
+
+验收脚本：`tools/rfs_admin/selftest_batch_rm.sh <build_dir>`（批量 vs 逐条
+逐 inode 等价、父先删跳过、fail-fast、SIGINT 提交、audit 全净）。
 
 ---
 
@@ -200,6 +232,13 @@ rfs_admin ravenfs-data.img rm /images/firmware.bin
 rfs_admin ravenfs-data.img rm -r /old_tree --shred
 rfs_admin ravenfs-data.img df
 rfs_admin ravenfs-data.img audit
+
+# 批量删除（一次挂载；清单可乱序，父目录先删时子路径自动跳过）
+rfs_admin ravenfs-data.img find /dirty > /tmp/dirty_paths.txt
+rfs_admin ravenfs-data.img rm --batch /tmp/dirty_paths.txt -r --shred --progress 1000
+# 或直接从 stdin 喂（等价）
+find /mnt/host/dirty -type f | sed 's#^/mnt/host#/#' | \
+    rfs_admin ravenfs-data.img rm --stdin -r
 ```
 
 ### 多用户与权限位（`--uid/--gid`）
