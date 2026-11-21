@@ -15,7 +15,7 @@ struct dentry *ravenfs_lookup(struct inode *dir, struct dentry *dentry,
 			      unsigned int flags);
 int ravenfs_iterate(struct file *file, struct dir_context *ctx);
 int ravenfs_create(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
-		   umode_t mode, bool excl);
+		   umode_t mode);
 struct dentry *ravenfs_mkdir(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
 			     umode_t mode);
 int ravenfs_unlink(struct inode *dir, struct dentry *dentry);

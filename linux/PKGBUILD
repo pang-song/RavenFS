@@ -3,6 +3,11 @@
 #   内核更新：DKMS alpm hook 自动为每个已装内核重编（需对应 *-headers）。
 #   initramfs：自带 /etc/mkinitcpio.conf.d/ravenfs.conf → 自动入镜像。
 #
+# pkgrel=3（2026-11-21）—— 适配 linux 7.3.5：inode_operations.create 去掉
+#   `bool excl` 形参（VFS 自身保证排他）；ravenfs_create 实现未使用 excl，
+#   纯签名同步。不修则 DKMS 在 7.3.5 上编不过 → ravenfs.ko 缺失、/rfs 与
+#   /rfs-kernel 全部挂不上（LpVice 2026-11-20 内核升级后实测）。
+#
 # pkgver=0.2.7（2026-11-14）—— 本版本内容：
 #   · TBW 计数口径三分账：io_write_* 收敛为**纯元数据**（mdata 行 / 位图 /
 #     SB / dentry / xattr / 压实），新增 io_data_*（文件数据块：buffered+mmap
@@ -32,7 +37,7 @@
 pkgname=ravenfs-dkms
 pkgver=0.2.7
 
-pkgrel=2
+pkgrel=3
 pkgdesc="RavenFS (experimental) kernel module, built via DKMS"
 arch=('x86_64')
 url="https://github.com/openclaw/openclaw"

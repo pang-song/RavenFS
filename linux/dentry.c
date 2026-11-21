@@ -80,7 +80,7 @@ static unsigned int ravenfs_dt(struct super_block *sb, u64 inum)
 /* ── lookup：hash 引导下行到叶，再按 (hash,name) 精确匹配 ── */
 
 int ravenfs_create(struct mnt_idmap *idmap, struct inode *dir,
-			  struct dentry *dentry, umode_t mode, bool excl)
+			  struct dentry *dentry, umode_t mode)
 {
 	struct super_block *sb = dir->i_sb;
 	struct ravenfs_sb_info *sbi = sb->s_fs_info;
