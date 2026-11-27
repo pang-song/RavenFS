@@ -1,10 +1,9 @@
 # RavenFS — 磁盘布局 v2.0（**单一权威文档**）
 
 > 2026-10-06 · 覆盖全盘格式契约（块模型 / 超级块 / B+树 / inode / 文件 / 目录 /
-> 名字数据面 / 全局 inode 数据面 / xattr / 魔数 / 不变量 / mkfs / 运行时 / 工具）。
+> 名字数据面 / 全局 inode 数据面 / xattr / 魔数 / 不变量 / mkfs / 运行时）。
 >
-> 本文**自包含**：v1.1 / v1.2_inode / v1.3_name_data_plane / v1 / block_model 等历史盘布局
-> 文档已随 v1.x 清理**删除**（2026-10-16）；其仍然有效的条款已**全部并入本文**。
+> 本文**自包含**，只描述盘面格式与运行时不变量，不记录实现进度。
 > 冲突之处以本文 + 盘面头（`include/disk_struct_v2.0.h` / `include/magics.h`）为准。
 >
 > 结构真值 = `include/disk_struct_v2.0.h`（C / C++ 双兼容，含 `static_assert`）；
@@ -31,9 +30,7 @@
 15. [不变量清单](#15-不变量清单)
 16. [mkfs v2.0 布局](#16-mkfs-v20-布局)
 17. [运行时模型（内存 / 锁 / 刷回 / 装载）](#17-运行时模型内存--锁--刷回--装载)
-18. [工具 / 端支持状态](#18-工具--端支持状态)
-19. [已知未决 / TODO](#19-已知未决--todo)
-20. [代码位置速查](#20-代码位置速查)
+18. [代码位置速查](#18-代码位置速查)
 
 ---
 
@@ -53,11 +50,6 @@ reformat，不提供迁移工具。**
 | 长名外置 | v1.1「每目录 10 档名字堆」→ v1.3/v2.0「每目录名字数据面」（§11） |
 | DIR `link_count` | v1.1 `size+2` → v1.2 起（D-12）**POSIX `2 + 直属子目录数`**（§8.6） |
 | 文件类型值域 | v1.1 `type:2` → v1.2+ `type:6`（§8.2） |
-
-**历史文档地位**：v1.1 / v1.2_inode / v1.3_name_data_plane / block_model 等历史盘布局
-文档已**删除**（2026-10-16，仅保留本 v2.0 权威文档）；其仍有效的条款已在本文重述。
-
-⚠️ `RAVENFS_VERSION = 0`（0 常被当「未初始化」）是否为最终值**待裁**；若换值须全端同步。
 
 ---
 
@@ -321,7 +313,6 @@ dentry 树：126 阶（127 槽）
   崩溃顺序：**先删 dentry（落盘）→ 后 `link_count--`**（窗口内计数虚高，fsck 以 dentry 扫描为准）。
 - **DIR（D-12，POSIX）**：`link_count = 2 + 直属 DIR 型子 inode 数`（空目录 = 2）；
   `size` 保持「条目数」原义，与 `link_count` **脱钩**。
-  （v1.1 的 `size+2` 语义已废除；存量盘需离线从 dentry 树重建。）
 
 ### 8.7 inode 号 ABI
 
@@ -462,7 +453,6 @@ struct ddentry_hint_t {                  // 16B
 
 v2.0 **新范式**：inode 存储 = 一段**弹性、逻辑紧密堆叠的 256B inode 数组**，物理以
 **8K 片**为单位从块分配器取块、经**映射树**定位；空闲用**扁 fr 快照**挂账。
-（v1.x 的固定 inode 数组 + inode 位图**整体切除**。）
 
 ### 12.1 坐标语言（★ 唯一换算入口）
 
@@ -516,7 +506,7 @@ struct inode_data_fr_snapshot_hdr {             // 64B
 };
 ```
 区布局：`[0:64) hdr` + `entry_count × 16B`；区块数 = `ceil((64 + count×16)/4096)`；
-**首块 1 块（4K）对齐**（2026-10-06 定；bit0 为纯保留位恒 0，与对齐无关）。
+**首块 1 块（4K）对齐**（bit0 为纯保留位恒 0，与对齐无关）。
 SB `inode_data_fr_ctl` = 区首块指针；`inode_data_fr_count` = entry_count。
 
 ### 12.4 分配器水位线（运行时，不落盘）
@@ -536,7 +526,7 @@ SB `inode_data_fr_ctl` = 区首块指针；`inode_data_fr_count` = entry_count�
 **唯一语义分叉**：`inode_data_fr_ctl` 指向**扁快照区**（非 B+树、无 inline 态）——全局 fr 载体是
 SB + 整刷扁数组，无「省块」收益，故不搞 inline。
 
-**A/B 混合（2026-10-05 定）**：
+**A/B 混合**：
 ```
 内存（全量常驻 + 两把互斥锁，热路径零盘上节点 I/O）
   映射 RBT（lblk→phys）  +  空闲 RBT（best-fit, inode 单位） + 水位线
@@ -556,9 +546,9 @@ inode 侧只有 `mode_xattr.xattr_ptr`（52 位块指针）；块**单块自描�
 ```c
 struct rfs_xattr_block_hdr {           // 32B
     uint32_t h_magic;                  // "RFSX" = 0x52465358（轻识别，非校验和）
-    uint32_t h_refcount;               // v1.2 恒 1
+    uint32_t h_refcount;               // 恒 1
     uint32_t h_blocks;                 // 恒 1
-    uint32_t h_hash;                   // v1.2 置 0
+    uint32_t h_hash;                   // 恒 0
     uint64_t h_reserved[2];
 };
 struct rfs_xattr_entry {               // 8B 定长头；名字紧随（4B 对齐）；值在 e_value_offs 处
@@ -680,7 +670,7 @@ CLI：`mkfs.ravenfs --v2.0 [-f]`；`--inode-ratio/--inode-count` 在 v2.0 下被
 - `inode_io_t { fs_allocator_t *plane; mdata_piece_caches_mgr *cache; }`。
 - 构造：`plane->inode_locate(inum)` 翻译出物理 8K 片基 → 内嵌 `mdata_piece_session` →
   `inode = &data[inum & 31]`；`dirty()` 片粒度脏标记；析构归还。
-- **`inode_read`/`inode_write` 已废除**：inode 访问统一走 `InodeSession`。
+- inode 访问统一走 `InodeSession`。
 
 ### 17.3 分配器 `fs_allocator_t`（双组）
 
@@ -713,39 +703,11 @@ CLI：`mkfs.ravenfs --v2.0 [-f]`；`--inode-ratio/--inode-count` 在 v2.0 下被
 
 ### 17.6 断电判据 / 周期
 
-`max(latest_syn_time, latest_mount_time) > latest_umount_time` ⇒ 非正常关机（或仍挂载）。30s 周期刷回（sb + 映射面 + 空闲面）为设计目标。
+`max(latest_syn_time, latest_mount_time) > latest_umount_time` ⇒ 非正常关机（或仍挂载）。30s 周期刷回（sb + 映射面 + 空闲面）。
 
 ---
 
-## 18. 工具 / 端支持状态
-
-| 端 | 状态 |
-|---|---|
-| `mkfs --v2.0`（`mkfs/mkfs_v20.cpp`，独立 TU） | ✅ 落地并实测 |
-| `tools/sbinfo`（按 magic 分派多 TU；解读数据面/扁 fr/root inode） | ✅ 落地并实测 |
-| `tests/header_selfcheck_v20.cpp`（尺寸/offset/契约常量/坐标恒等/位域断言） | ✅ |
-| god `RavenFS_juvenile`（挂载/读写/分配/落盘/tree 重挂载/audit v2.0） | ✅ 落地并全测全绿 |
-| ko（`super.c` / `inode_cache.c` / `allocator_adapter.c`） | ⬜ 待办 |
-| `tools/rfs_trim`（离线裁剪：BLKDISCARD / PUNCH_HOLE，v2.0 几何 + CRC 闸） | ✅ 落地并镜像实测 |
-| `tools/rfs_compact`（综合压实器：拧水 → DIR fr+名字面 / 文件三档门） | ✅ 落地并镜像实测 |
-| `tools/rfs_fsck`（泄露回收：只读判定 → 结构面守门 → 回收 + 复验） | ✅ 落地并镜像实测 |
-| `bitmap_hotspot` / `check_super.py` | ⬜ 待办 |
-| `bitmap_slices.{hpp,cpp}` / `_v2` | 已从构建移出（待删文件本体） |
-
----
-
-## 19. 已知未决 / TODO
-
-1. **`RAVENFS_VERSION = 0`** 是否最终值（0 常被当「未初始化」）；若换值须全端同步。
-2. **分配器水位线不落盘**：崩溃窗口内如何保证「不重复分配」——当前归运行时 `fs_allocator`
-   纪律（单调 / 分配前持久化待定）。
-3. **30s 定时刷回**：当前仅在卸载 `all_sycn` 全量刷回；周期线程 + 断电判据待接线。
-4. **迁移**：v1.x → v2.0 无迁移工具（破坏性 reformat）。
-5. **fr 区对齐**：现为 1 块（4K）对齐（§12.3）；盘头旧注释「8K」已同步修正。
-
----
-
-## 20. 代码位置速查
+## 18. 代码位置速查
 
 - **契约**：`include/disk_struct_v2.0.h`、`include/magics.h`、`include/ravenfs/rc.hpp`。
 - **运行时**：`include/ravenfs/fs_allocator.hpp`（分配器双组 + inode 数据面）、
