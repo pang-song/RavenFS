@@ -53,6 +53,21 @@
 static bool g_json = false;
 static bool g_readonly_flag = false;
 
+/* ── Windows 构建的写能力开关（默认锁死）──────────────────────────
+ * 救援场景的默认姿势是「只读」：同一个物理盘上通常还躺着 Windows 自己
+ * 的卷（C: / EFI / 恢复分区），Windows 会拒绝对这些扇区的整盘写
+ * （ERROR_ACCESS_DENIED），而任何绕过尝试都只会毁数据。
+ * 因此 Windows 版把写命令锁在 --unsafe-write 后面，显式解锁才放行。
+ * Linux 构建不读这个标志（行为与历史版本逐字节一致）。 */
+static bool g_win_write_unlock = false;
+
+#ifdef _WIN32
+/* rfs_win_open：`\\.\PhysicalDriveN` 走 CreateFileW + _open_osfhandle；
+ * 普通路径退回 _open。实现见 tools/rfs_win/win_platform.cpp。 */
+extern "C" int rfs_win_open(const char *path, int readonly);
+extern "C" int rfs_win_is_device(const char *path);
+#endif
+
 /* ── 可选的“身份”建模（--uid/--gid）────────────────────────────────
  * 默认不启用：uid=gid=0（root），**不做任何权限检查**，行为与历史版本
  * 逐字节一致——运维工具的第一性原则是“离线镜像上无阻运维”。
@@ -138,6 +153,11 @@ static bool ptr_invalid(uint64_t p) { return p == kPtrInvalid52 || p == PTR_INVA
         "                  给了 --uid/--gid 才启用 Linux VFS 权限（属主/属组/other\n"
         "                  + root 旁路）；新建 inode 按该身份铸 uid/gid\n"
         "      --help      本帮助\n"
+#ifdef _WIN32
+        "      --unsafe-write  Windows 版显式解锁写命令（默认只读）\n"
+        "                  同盘存在 Windows 卷时整盘写会被系统拒绝；\n"
+        "                  要写/修请在 WinPE 或 WSL2/live USB 下操作\n"
+#endif
         "\n"
         "只读命令:\n"
         "  info                                    SB / 几何 / 占用 / 空闲\n"
@@ -320,11 +340,21 @@ static bool mount_image(const std::string &path, bool readonly, FsHandle &h,
                         std::string &err)
 {
     int flags = readonly ? O_RDONLY : O_RDWR;
+#ifdef _WIN32
+    h.fd = rfs_win_open(path.c_str(), readonly ? 1 : 0);
+#else
     h.fd = ::open(path.c_str(), flags);
+#endif
     if (h.fd < 0) {
         err = "open " + path + " 失败: " + std::strerror(errno);
+#ifdef _WIN32
+        if (rfs_win_is_device(path.c_str()))
+            err += "\n  物理盘需以管理员身份运行；若该盘上有 Windows 已挂载的卷，"
+                   "写句柄会被系统拒绝（只读仍可用）。";
+#endif
         return false;
     }
+    (void)flags;
     h.readonly = readonly;
 
     linux_userspace_mount_t mnt{};
@@ -345,8 +375,22 @@ static bool mount_image(const std::string &path, bool readonly, FsHandle &h,
     mnt.logical_processor_count = 1;
 
     uint64_t rc = 0;
-    h.fs = std::make_unique<RavenFS_juvenile>(mnt, &rc);
-    if (!h.fs->is_mounted()) {
+    auto attempt = [&](bool is_direct) -> bool {
+        mnt.dev.is_device_direct = is_direct;
+        h.fs = std::make_unique<RavenFS_juvenile>(mnt, &rc);
+        if (h.fs->is_mounted()) return true;
+        h.fs.reset();
+        return false;
+    };
+    bool mounted = attempt(false);            /* 首选：mmap 后端（普通镜像） */
+#ifdef _WIN32
+    /* 物理盘句柄上 CreateFileMapping 可能被驱动/卷管理器拒绝 → 回退直写
+     * 后端（read_block/write_block 全走 pread/pwrite）。核心契约禁止
+     * readonly + direct，所以只读挂载不提供回退：宁可明确报错，也不
+     * 用可写句柄假装只读。 */
+    if (!mounted && !readonly) mounted = attempt(true);
+#endif
+    if (!mounted) {
         char b[160];
         std::snprintf(b, sizeof(b), "挂载 %s 失败: %s (rc=%" PRIu64 ")",
                       path.c_str(), rc_name(rc), rc);
@@ -3585,6 +3629,7 @@ int main(int argc, char **argv)
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--readonly") { g_readonly_flag = true; continue; }
+        if (a == "--unsafe-write") { g_win_write_unlock = true; continue; }
         if (a == "--json") { g_json = true; continue; }
         if (a == "--uid" || a == "-u") {
             if (i + 1 >= argc || !parse_id(argv[++i], g_cred_uid)) {
@@ -3650,6 +3695,25 @@ int main(int argc, char **argv)
         errf("未知命令: %s", cmd.c_str());
         usage(2);
     }
+
+#ifdef _WIN32
+    /* Windows 版写闸门：必须在 mount 之前、写盘之前拒绝。
+     * script 按「脚本里是否真有写命令」判定，纯读脚本不需要解锁。 */
+    if (is_write && !g_win_write_unlock) {
+        bool need_unlock = true;
+        if (cmd == "script") {
+            need_unlock = false;
+            for (const auto &sc : script_plan.cmds)
+                if (command_is_write(sc.cmd)) { need_unlock = true; break; }
+        }
+        if (need_unlock) {
+            errf("Windows 版默认只读：写命令 '%s' 需显式加 --unsafe-write 解锁。\n"
+                 "  同盘存在 Windows 卷时整盘写会被系统拒绝（ERROR_ACCESS_DENIED）；\n"
+                 "  要写/修请在 WinPE 或 WSL2/live USB 下操作。", cmd.c_str());
+            return 2;
+        }
+    }
+#endif
 
     FsHandle h;
     std::string err;

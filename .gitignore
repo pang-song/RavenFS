@@ -89,3 +89,6 @@ tbw.log
 
 # NVMe 全盘日志快照（大体积，含盘面清单）
 nvmelog*.txt
+
+# rfs_admin Windows 交叉编译产物（tools/rfs_win）
+build_win/
